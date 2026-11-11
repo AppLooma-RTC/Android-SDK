@@ -58,20 +58,31 @@ internal object DeviceTelemetry {
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     /**
+     * Whether a server answer for this phone, OS and SDK version is cached.
+     * False on the first run after an SDK update: until then the engine knows
+     * nothing of the server's per-phone rules (denied encoders, codec choice).
+     */
+    fun hasConfig(context: Context): Boolean = try { prefs(context).getString("key", null) == queryKey() } catch (_: Throwable) { false }
+
+    /**
      * Refreshes the config in the background when the cached one is older than
      * its ttl. [onChanged] runs on the worker thread when a new answer arrived.
+     * The returned latch opens when this refresh is over (at once when nothing
+     * was started), so a first join can wait a moment for the rules.
      */
-    fun refresh(context: Context, token: String, onChanged: () -> Unit) {
-        if (token.isBlank()) return
+    fun refresh(context: Context, token: String, onChanged: () -> Unit): java.util.concurrent.CountDownLatch {
+        val done = java.util.concurrent.CountDownLatch(1)
+        if (token.isBlank()) { done.countDown(); return done }
         flushWithoutJoin(context, token)
-        if (fetching) return
+        if (fetching) { done.countDown(); return done }
         fetching = true
         val app = context.applicationContext
         try {
             io.execute {
-                try { fetch(app, token, onChanged) } catch (_: Throwable) {} finally { fetching = false }
+                try { fetch(app, token, onChanged) } catch (_: Throwable) {} finally { fetching = false; done.countDown() }
             }
-        } catch (_: Throwable) { fetching = false }
+        } catch (_: Throwable) { fetching = false; done.countDown() }
+        return done
     }
 
     private fun fetch(context: Context, token: String, onChanged: () -> Unit) {

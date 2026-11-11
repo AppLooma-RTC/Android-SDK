@@ -419,6 +419,31 @@ class AppEngine private constructor(
             timber.log.Timber.plant(tree)
         }
 
+        /**
+         * Transport log lines that mean a publisher renegotiation went wrong.
+         * Seen when the camera is published with H.264 plus the VP8 backup
+         * layer and the capture pipeline changes within the same second (a
+         * texture processor installed right after publish): the offer/answer
+         * order breaks and the camera track never reaches the server while
+         * audio does. The transport logs it and carries on, so the engine
+         * watches for it and republishes the camera.
+         */
+        private val NEGOTIATION_FAILURE = listOf("Failed to set local offer sdp", "Failed to set remote answer sdp", "order of m-lines", "error setting local description")
+        @Volatile private var negotiationTree: timber.log.Timber.Tree? = null
+
+        private fun plantNegotiationWatch() {
+            if (negotiationTree != null) return
+            val tree = object : timber.log.Timber.Tree() {
+                override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
+                    if (priority < android.util.Log.WARN) return
+                    if (NEGOTIATION_FAILURE.none { message.contains(it, ignoreCase = true) }) return
+                    synchronized(liveEngines) { liveEngines.keys.toList() }.forEach { it.onNegotiationFailed(message) }
+                }
+            }
+            negotiationTree = tree
+            try { timber.log.Timber.plant(tree) } catch (_: Throwable) { negotiationTree = null }
+        }
+
         // The transport's upstream name, kept out of the source text itself (white-label rule).
         private val ENGINE_NAME = Regex(String(byteArrayOf(40, 63, 105, 41, 108, 105, 118, 101, 91, 32, 95, 45, 93, 63, 107, 105, 116), Charsets.US_ASCII))
 
@@ -654,6 +679,7 @@ class AppEngine private constructor(
         fun create(context: Context, appId: String, eventHandler: AppEventHandler? = null, options: AppEngineOptions = AppEngineOptions()): AppEngine {
             require(appId.isNotBlank()) { "AppEngine.create: appId is required" }
             CodecMemory.apply(context)
+            plantNegotiationWatch()
             checkWeakDevice(context.applicationContext)
             DeviceTelemetry.region = options.region.code
             DeviceTelemetry.load(context)
@@ -758,8 +784,18 @@ class AppEngine private constructor(
         armTokenTimer(token)
         // Device tuning: this join uses the cached answer (already in the room
         // options); a fresh one is fetched in the background and applies to
-        // the next publish. Never blocks the join.
-        DeviceTelemetry.refresh(appContext, token) { onMain { refreshPublishDefaults() } }
+        // the next publish. The one exception is the first run on this SDK
+        // version, when nothing is cached: then the join waits up to 1.5 s for
+        // the server's per-phone rules, otherwise a phone whose hardware H.264
+        // the server has denied would publish it once more (realme RMX5555 on
+        // the first 0.9.1 session, 2026-11-11) before the rule took effect.
+        val firstConfig = !DeviceTelemetry.hasConfig(appContext)
+        val configReady = DeviceTelemetry.refresh(appContext, token) { onMain { refreshPublishDefaults() } }
+        if (firstConfig) {
+            val got = withContext(Dispatchers.IO) { configReady.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            debug("device tuning: first run on this SDK version, ${if (got) "rules received" else "no answer within 1.5 s, continuing"}")
+            refreshPublishDefaults()
+        }
         subscribeEvents()
         // Auto-subscribe so an audience member (and every co-host) receives all
         // published tracks the moment they join — no manual per-track subscribe.
@@ -810,10 +846,15 @@ class AppEngine private constructor(
 
         applyAudienceLatency(lastRole == AppRole.AUDIENCE || lastCanPublish == false)
         if (options.role != AppRole.AUDIENCE) {
-            if (options.microphone) room.localParticipant.setMicrophoneEnabled(true)
-            if (options.camera && cameraAllowed()) room.localParticipant.setCameraEnabled(true)
+            // What the app asked for while the join was in flight wins over the join options.
+            val micOn = preJoinMic ?: options.microphone
+            val camOn = preJoinCamera ?: options.camera
+            if (preJoinMic != null || preJoinCamera != null) debug("join: applying pre-join state mic=$micOn camera=$camOn")
+            preJoinMic = null; preJoinCamera = null
+            if (micOn) room.localParticipant.setMicrophoneEnabled(true) else micWanted = false
+            if (camOn && cameraAllowed()) room.localParticipant.setCameraEnabled(true)
             probePublisher()
-        }
+        } else { preJoinMic = null; preJoinCamera = null }
     }
 
     /* ------------------------------------------------------------------ */
@@ -979,6 +1020,7 @@ class AppEngine private constructor(
         statsJob?.cancel(); statsJob = null
         room.disconnect()
         isJoined = false
+        preJoinMic = null; preJoinCamera = null
         cancelPendingLeaves()
         users.clear()
         setConnectionState(AppConnectionState.DISCONNECTED, AppConnectionReason.LEAVE_CHANNEL)
@@ -1036,6 +1078,7 @@ class AppEngine private constructor(
     // permission, publish rejected) is reported rather than thrown from a
     // coroutine, where it would crash the host application.
     fun enableCamera(on: Boolean) = launchSafely {
+        if (!isJoined) preJoinCamera = on
         endPreview()
         if (on && localVideoTrack == null && !cameraAllowed()) return@launchSafely
         localFallbackMuted = false; room.localParticipant.setCameraEnabled(on); notifyLocalVideoChanged()
@@ -1049,6 +1092,7 @@ class AppEngine private constructor(
      */
     fun enableMicrophone(on: Boolean) = launchSafely {
         micWanted = on
+        if (!isJoined) preJoinMic = on
         if (on) {
             mixer.micMuted = false
             room.localParticipant.setMicrophoneEnabled(true)
@@ -1065,6 +1109,16 @@ class AppEngine private constructor(
     /** Whether you asked for the microphone to be on (what a mic button should show). */
     val isMicrophoneEnabled: Boolean get() = micWanted
     private var micWanted = true
+
+    /**
+     * `enableMicrophone` / `enableCamera` called before the join completes:
+     * remembered and applied when it does, in place of the join options. An
+     * app that re-enters a room muted calls `enableMicrophone(false)` right
+     * after `joinChannel`; before 0.9.2 the join then turned the microphone on
+     * regardless and the user was heard while their button showed muted.
+     */
+    @Volatile private var preJoinMic: Boolean? = null
+    @Volatile private var preJoinCamera: Boolean? = null
 
     /** Music ended or was stopped: a logically muted microphone now really mutes. */
     private fun afterMusicEnded() {
@@ -1150,7 +1204,7 @@ class AppEngine private constructor(
         if (SharedAudio.activeScenario == null) return false
         val handler = SharedAudio.switcher(appContext)
         val wanted = handler.availableAudioDevices.firstOrNull { it.toRoute() == route } ?: return false
-        handler.selectDevice(wanted)
+        SharedAudio.select(appContext, handler, wanted)
         return true
     }
 
@@ -1233,8 +1287,8 @@ class AppEngine private constructor(
 
     private val encoderWatchdog = EncoderWatchdog()
     private val viewerReports = ViewerReports()
-    /** Stall reports while our encoder is producing: three in three minutes make them persistent. */
-    internal val stallReports = ViewerReports(windowMs = 180_000, needed = 3)
+    /** Stall reports while our encoder is producing: two in three minutes make them persistent (0.9.1 needed three; viewers report every ~20 s, so the fallback took a minute). */
+    internal val stallReports = ViewerReports(windowMs = 180_000, needed = 2)
     private val fallbackGate = FallbackGate()
     private val cameraRestarts = CameraRestartBudget()
     private var watchedRtc: Any? = null
@@ -1320,6 +1374,32 @@ class AppEngine private constructor(
         healthySince = -1L
         log("video encoder unhealthy: frames=${sample.framesEncoded} keyFrames=${sample.keyFramesEncoded} sent=${sample.framesSent}")
         fallBack(reason)
+    }
+
+    @Volatile private var lastNegotiationRecovery = 0L
+
+    /**
+     * The transport reported a failed publisher offer/answer (see
+     * NEGOTIATION_FAILURE). If the camera is on, republish it after a moment
+     * so the track reaches the server; the camera restart budget (3 per
+     * session, 30 s apart) keeps a phone that cannot negotiate from looping.
+     */
+    internal fun onNegotiationFailed(message: String) {
+        if (!isJoined) return
+        val track = localVideoTrack as? com.applooma.rtc.transport.room.track.LocalVideoTrack ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastNegotiationRecovery < 10_000) return
+        lastNegotiationRecovery = now
+        log("publisher negotiation failed: ${message.take(160)}")
+        Diagnostics.problem(DiagPolicy.PROBLEM_FALLBACK)
+        launchSafely {
+            kotlinx.coroutines.delay(1500)
+            if (!isJoined || localVideoTrack !== track) return@launchSafely
+            if (!cameraRestarts.tryAcquire(System.currentTimeMillis())) { log("negotiation recovery: camera restart budget spent"); return@launchSafely }
+            log("negotiation recovery: republishing the camera (${cameraRestarts.count}/3)")
+            republishCamera(track)
+            notifyLocalVideoChanged()
+        }
     }
 
     /**
@@ -1417,7 +1497,7 @@ class AppEngine private constructor(
         val software = AppLoomaVideoEncoderFactory.findHardwareEncoder(mimeOfCodec(codec)) == null
         val single = !resolveVideo(videoConfig).simulcast
         val producing = encoderWatchdog.producedRecently(now)
-        // Three stall reports within three minutes (never the 1:1 shortcut) count as persistent.
+        // Two stall reports within three minutes (never the 1:1 shortcut) count as persistent.
         val persistent = producing && stallReports.onReport(now, viewer, 2)
         val action = ViewerReportRule.decide(software, single, producing, persistent)
         log("viewer uid=$viewer reports no picture (codec=${msg.optString("codec")}) encoder=${if (software) "sw" else "hw"} single=$single producing=$producing persistent=$persistent -> $action")

@@ -160,6 +160,7 @@ internal object SharedAudio {
      * came up on the earpiece). null = the scenario's default.
      */
     @Volatile var preferSpeaker: Boolean? = null
+    @Volatile private var appCtx: Context? = null
 
     @Synchronized fun switcher(context: Context): AudioSwitchHandler =
         switcher ?: AudioSwitchHandler(context.applicationContext).also { s ->
@@ -183,6 +184,7 @@ internal object SharedAudio {
 
     @Synchronized private fun acquire(context: Context, owner: Any, scenario: AppAudioScenario, profile: AudioProfileSettings) {
         if (!holders.add(owner)) return
+        appCtx = context.applicationContext
         val s = switcher(context)
         if (holders.size == 1) {
             activeProfile = profile
@@ -198,6 +200,9 @@ internal object SharedAudio {
         if (!holders.remove(owner)) return
         if (holders.isEmpty()) {
             switcher?.stop()
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                try { (appCtx?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.clearCommunicationDevice() } catch (_: Throwable) {}
+            }
             activeScenario = null
             activeProfile = null
             preferSpeaker = null // the next channel starts from its own scenario's default
@@ -212,7 +217,42 @@ internal object SharedAudio {
         // Pick the best device in the new order now; the switcher only re-picks on device changes.
         val order = s.preferredDeviceList ?: return
         val best = order.asSequence().mapNotNull { cls -> s.availableAudioDevices.firstOrNull { cls.isInstance(it) } }.firstOrNull()
-        if (best != null) s.selectDevice(best)
+        if (best != null) select(context, s, best)
+    }
+
+    /**
+     * Selects an output and makes the phone honour it. The switcher's own
+     * selection only flips the legacy speakerphone flag; in the MEDIA scenario
+     * playout runs with media attributes, which many phones (vivo, realme,
+     * Infinix seen) keep on the loudspeaker regardless, so "speaker off" did
+     * nothing audible. On Android 12+ `setCommunicationDevice` is the call
+     * that moves every stream of a communication-mode app to the chosen
+     * output. The selection is posted to the main thread by the switcher, so
+     * the route change is announced once it has gone through.
+     */
+    fun select(context: Context, s: AudioSwitchHandler, device: com.twilio.audioswitch.AudioDevice) {
+        s.selectDevice(device)
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                    val wantedTypes = when (device) {
+                        is com.twilio.audioswitch.AudioDevice.Earpiece -> intArrayOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+                        is com.twilio.audioswitch.AudioDevice.Speakerphone -> intArrayOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+                        is com.twilio.audioswitch.AudioDevice.WiredHeadset -> intArrayOf(android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET, android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES, android.media.AudioDeviceInfo.TYPE_USB_HEADSET)
+                        is com.twilio.audioswitch.AudioDevice.BluetoothHeadset -> intArrayOf(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, android.media.AudioDeviceInfo.TYPE_BLE_HEADSET)
+                        else -> intArrayOf()
+                    }
+                    val target = am.availableCommunicationDevices.firstOrNull { it.type in wantedTypes }
+                    if (target != null) {
+                        val ok = am.setCommunicationDevice(target)
+                        AppEngine.debug("audio route: communication device -> ${device.name} (${if (ok) "applied" else "refused"})")
+                    }
+                }
+            } catch (t: Throwable) { AppEngine.debug("audio route: communication device failed: $t") }
+            // Announce the route now that the selection has run.
+            snapshotListeners().forEach { it(s.availableAudioDevices, s.selectedAudioDevice ?: device) }
+        }
     }
 
     private fun configure(s: AudioSwitchHandler, scenario: AppAudioScenario) {

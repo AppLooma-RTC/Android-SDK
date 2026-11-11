@@ -1,5 +1,15 @@
 # Changelog
 
+## rtc-android 0.9.2 — 2026-11-11
+
+Fixes from the Cute Live / Nur Live report of 11 Nov.
+
+- `enableMicrophone(false)` / `enableCamera(...)` called while a join is in flight are remembered and applied when the join completes, instead of being overridden by the join options. A user who re-entered a room muted was heard while their button showed muted.
+- Speaker off now really moves playout to the earpiece in the MEDIA scenario: on Android 12+ the SDK sets the communication device (`setCommunicationDevice`) after selecting a route, which many phones (vivo, realme, Infinix) need; the legacy speakerphone flag alone left media playout on the loudspeaker. `onAudioRouteChanged` fires once the selection has gone through, and `currentAudioRoute` reflects it. Same for `setAudioRoute(...)`.
+- A failed publisher renegotiation ("Failed to set local offer sdp … order of m-lines", seen when a texture processor was installed within a second of publishing H.264 with the VP8 backup layer) no longer leaves the camera off the server: the engine detects it and republishes the camera after 1.5 s, within the camera restart budget (3 per session).
+- First session after an SDK update: the join waits up to 1.5 s for the server's per-phone rules before publishing, so a phone whose hardware H.264 the server has denied does not publish it once more. Before, the rules only applied from the second session on.
+- Viewer "no picture" reports on a producing hardware encoder count towards the codec fallback after two reports in three minutes (was three).
+
 ## rtc-android 0.9.1 — 2026-11-11
 
 - Smart routing is tried twice with a 3 s wait each (was once, 2 s) and a final failure is logged as a warning (`AppLoomaRTC`: "Smart routing failed…"). Before, a slow route answer made the phone connect to the token's server in silence while later joiners were routed elsewhere, and one live stream ran as two rooms (Nur Live, 10 Nov). The API side no longer waits on a media server that has stopped answering.
