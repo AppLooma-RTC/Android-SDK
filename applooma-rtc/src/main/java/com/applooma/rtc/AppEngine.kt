@@ -2502,7 +2502,13 @@ class AppEngine private constructor(
                         val frame = try { JSONObject(String(event.data, Charsets.UTF_8)) } catch (_: Exception) { null }
                         when (frame?.optString("type")) {
                             MESSAGE_TYPE -> eventHandler?.onMessage(parseMessage(frame, from))
-                            GIFT_TYPE -> AppGiftEvent.tryParse(event.data)?.let { eventHandler?.onGiftReceived(it) }
+                            // Gifts are sent by the AppLooma server (POST /v1/gifts/send),
+                            // which arrives with no participant. A frame of this type from a
+                            // participant is a forgery (anyone in the room may publish data)
+                            // and is dropped.
+                            GIFT_TYPE -> if (event.participant != null) {
+                                debug("dropped a gift frame sent by a participant")
+                            } else AppGiftEvent.tryParse(event.data)?.let { eventHandler?.onGiftReceived(it) }
                             else -> eventHandler?.onDataReceived(event.data, from)
                         }
                     }

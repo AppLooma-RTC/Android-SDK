@@ -4,6 +4,7 @@
 
 Fixes from the Cute Live / Nur Live report of 11 Nov.
 
+- Gift events are accepted only from the AppLooma server. A data frame of type `applooma.gift` published by a participant (anyone in a room may publish data) used to be reported as a real gift; it is now dropped.
 - `enableMicrophone(false)` / `enableCamera(...)` called while a join is in flight are remembered and applied when the join completes, instead of being overridden by the join options. A user who re-entered a room muted was heard while their button showed muted.
 - Speaker off now really moves playout to the earpiece in the MEDIA scenario: on Android 12+ the SDK sets the communication device (`setCommunicationDevice`) after selecting a route, which many phones (vivo, realme, Infinix) need; the legacy speakerphone flag alone left media playout on the loudspeaker. `onAudioRouteChanged` fires once the selection has gone through, and `currentAudioRoute` reflects it. Same for `setAudioRoute(...)`.
 - A failed publisher renegotiation ("Failed to set local offer sdp … order of m-lines", seen when a texture processor was installed within a second of publishing H.264 with the VP8 backup layer) no longer leaves the camera off the server: the engine detects it and republishes the camera after 1.5 s, within the camera restart budget (3 per session).
