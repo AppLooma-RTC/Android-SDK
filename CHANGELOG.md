@@ -1,5 +1,15 @@
 # Changelog
 
+## rtc-android 0.9.3 — unreleased
+
+From the Probashi Live / Cute Live report of 25 Nov.
+
+- `AppVideoConfig.startBitrate`: where the bandwidth estimate starts when the camera is published. By default the SDK reuses the last estimate this phone measured on the same kind of network (Wi-Fi / mobile, kept 7 days, 80% of what was measured), or 800 kbps when there is none; never above `maxBitrate`. Before, the estimate started at a few hundred kbps and a host on a long-round-trip link needed a minute or more to reach 720p.
+- `AppVideoConfig.minBitrate` is now applied on the camera's sender (with simulcast, on the top layer). Before, it was accepted but had no effect on Android. Above what the network carries the encoder still sends this much, so keep it modest.
+- `AppAudioOptions.mediaModeWhileListening` (default off): in the MEDIA scenario the phone plays in normal media mode while your microphone is off, so remote audio comes from the loudspeaker like any video app, also on phones that keep call-mode audio on the earpiece (Samsung Galaxy A21s seen). Turning the microphone on switches to call mode with echo cancellation before the recorder opens; turning it off goes back. Choosing the earpiece keeps call mode.
+- `AppEngineOptions.connectTimeoutMs` (2 000–15 000, default 5 000): how long the direct connection may take before the SDK gives up on it and, with `cloudProxy` AUTO, retries through the cloud proxy.
+- `onFirstRemoteVideoFrameTimings(uid, AppFirstFrameTimings)`: the moment of `onFirstRemoteVideoFrame` with where the time went: `connectedMs`, `videoSubscribedMs` (the stream arrived) and `firstFrameMs`, each from `joinChannel`. The same line is written to the debug log.
+
 ## rtc-android 0.9.2 — 2026-11-11
 
 Fixes from the Cute Live / Nur Live report of 11 Nov.
