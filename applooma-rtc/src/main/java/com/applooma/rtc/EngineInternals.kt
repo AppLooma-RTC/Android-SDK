@@ -32,6 +32,11 @@ internal object TrackAccess {
         try { com.applooma.rtc.transport.room.Room::class.java.declaredFields.firstOrNull { it.type == com.applooma.rtc.transport.room.RTCEngine::class.java }?.apply { isAccessible = true } } catch (_: Throwable) { null }
     }
 
+    /** The room's publisher connection, or null when it is not up (or not reachable). */
+    fun publisherConnection(room: com.applooma.rtc.transport.room.Room): org.webrtc.PeerConnection? = try {
+        (roomEngineField?.get(room) as? com.applooma.rtc.transport.room.RTCEngine)?.getPublisherPeerConnection()
+    } catch (_: Throwable) { null }
+
     fun source(track: LocalVideoTrack): VideoSource? = try { sourceField?.get(track) as? VideoSource } catch (_: Throwable) { null }
 
     /**
@@ -160,6 +165,31 @@ internal object SharedAudio {
      * came up on the earpiece). null = the scenario's default.
      */
     @Volatile var preferSpeaker: Boolean? = null
+    /**
+     * AppAudioOptions.mediaModeWhileListening in force: the MEDIA scenario
+     * with the microphone off plays in normal media mode (no communication
+     * device, loudspeaker like a video app).
+     */
+    @Volatile var listeningMedia = false
+        private set
+
+    /** Switch between listening (normal media mode) and talking (call mode) in the MEDIA scenario. */
+    @Synchronized fun setListeningMedia(context: Context, on: Boolean) {
+        if (activeScenario != AppAudioScenario.MEDIA || activeProfile?.normalMode == true) return
+        // An explicit earpiece choice needs call mode.
+        val want = on && preferSpeaker != false
+        if (listeningMedia == want) return
+        listeningMedia = want
+        val s = switcher ?: return
+        configure(s, AppAudioScenario.MEDIA)
+        try {
+            val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            if (want && android.os.Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice()
+            am.mode = s.audioMode
+            AppEngine.debug("audio mode -> ${if (want) "media (listening)" else "call (microphone on)"}")
+        } catch (t: Throwable) { AppEngine.debug("audio mode switch failed: $t") }
+        reapply(context)
+    }
     @Volatile private var appCtx: Context? = null
 
     @Synchronized fun switcher(context: Context): AudioSwitchHandler =
@@ -206,6 +236,7 @@ internal object SharedAudio {
             activeScenario = null
             activeProfile = null
             preferSpeaker = null // the next channel starts from its own scenario's default
+            listeningMedia = false
         }
     }
 
@@ -234,7 +265,7 @@ internal object SharedAudio {
         s.selectDevice(device)
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             try {
-                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                if (android.os.Build.VERSION.SDK_INT >= 31 && !listeningMedia) {
                     val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                     val wantedTypes = when (device) {
                         is com.twilio.audioswitch.AudioDevice.Earpiece -> intArrayOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
@@ -256,7 +287,7 @@ internal object SharedAudio {
     }
 
     private fun configure(s: AudioSwitchHandler, scenario: AppAudioScenario) {
-        val normal = activeProfile?.normalMode == true
+        val normal = activeProfile?.normalMode == true || listeningMedia
         val media = normal || scenario == AppAudioScenario.MEDIA
         // Same values the engine applies to its own switcher for these audio types.
         s.audioMode = if (normal) android.media.AudioManager.MODE_NORMAL else if (media) MicCapture.mediaMode() else android.media.AudioManager.MODE_IN_COMMUNICATION

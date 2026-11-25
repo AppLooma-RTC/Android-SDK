@@ -154,7 +154,7 @@ class AppEngine private constructor(
         context.applicationContext,
         options = roomOptions(options),
         overrides = TransportOverrides(
-            okHttpClient = signalHttp,
+            okHttpClient = signalHttpFor(options.connectTimeoutMs),
             // Our own encoder factory: hardware H.264/VP8/H.265 on MediaTek,
             // Unisoc, HiSilicon and Codec2-only Qualcomm phones too, not just
             // the two vendors the engine's stock factory accepts. It shares one
@@ -359,6 +359,16 @@ class AppEngine private constructor(
          * Once connected the socket has no read deadline (OkHttp clears it for
          * WebSockets), so a quiet room is never dropped.
          */
+        /** [signalHttp] with the app's [AppEngineOptions.connectTimeoutMs] (2-15 s; the whole call gets 7 s more). */
+        internal fun signalHttpFor(connectTimeoutMs: Long): okhttp3.OkHttpClient {
+            val ms = connectTimeoutMs.coerceIn(2_000, 15_000)
+            if (ms == 5_000L) return signalHttp
+            return signalHttp.newBuilder()
+                .connectTimeout(ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .callTimeout(maxOf(12_000, ms + 7_000), java.util.concurrent.TimeUnit.MILLISECONDS)
+                .build()
+        }
+
         internal val signalHttp: okhttp3.OkHttpClient by lazy {
             okhttp3.OkHttpClient.Builder()
                 .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
@@ -765,6 +775,9 @@ class AppEngine private constructor(
         // Smart routing: pick the media server for this device / room (our own URLs only).
         @Suppress("NAME_SHADOWING") val wsUrl = if (options.smartRouting) SmartRoute.resolve(token, wsUrl) else wsUrl
         joinStartedAt = System.currentTimeMillis()
+        joinConnectedMs = -1L
+        bitratesAppliedFor = null
+        startBitrateSet = false
         firstFrameSeen.clear()
         resetCodecRecovery()
         joinToken = token
@@ -780,7 +793,7 @@ class AppEngine private constructor(
         //   adb shell setprop debug.applooma.earmonitor 1
         MicCapture.prop("debug.applooma.voicechanger")?.takeIf { it.isNotBlank() }?.let { setVoiceChangerPreset(AppVoiceChanger.fromKey(it)); debug("voice changer (test switch): ${voiceChangerPreset.key}") }
         if (MicCapture.flag("earmonitor", false)) { enableInEarMonitoring(true); debug("in-ear monitoring (test switch): on") }
-        keepAlive.start(this.options.audio.audioKeepAlive && DeviceTelemetry.current.audioKeepAlive && MicCapture.flag("commkeepalive", true))
+        keepAlive.start(keepAliveAllowed())
         armTokenTimer(token)
         // Device tuning: this join uses the cached answer (already in the room
         // options); a fresh one is fetched in the background and applies to
@@ -832,7 +845,9 @@ class AppEngine private constructor(
         isJoined = true
         debug("connected localUid=$localUid")
         onMain { setConnectionState(AppConnectionState.CONNECTED, AppConnectionReason.JOIN_SUCCESS) }
-        eventHandler?.onConnectionStage(AppConnectionStage.CONNECTED, null, elapsedSinceJoin())
+        joinConnectedMs = elapsedSinceJoin()
+        updateListeningMode()
+        eventHandler?.onConnectionStage(AppConnectionStage.CONNECTED, null, joinConnectedMs)
 
         // Participants already in the room when we join never produce a
         // ParticipantConnected event; without this an audience member joining a
@@ -852,7 +867,7 @@ class AppEngine private constructor(
             if (preJoinMic != null || preJoinCamera != null) debug("join: applying pre-join state mic=$micOn camera=$camOn")
             preJoinMic = null; preJoinCamera = null
             if (micOn) room.localParticipant.setMicrophoneEnabled(true) else micWanted = false
-            if (camOn && cameraAllowed()) room.localParticipant.setCameraEnabled(true)
+            if (camOn && cameraAllowed()) { room.localParticipant.setCameraEnabled(true); applyPublishBitrates() }
             probePublisher()
         } else { preJoinMic = null; preJoinCamera = null }
     }
@@ -965,7 +980,7 @@ class AppEngine private constructor(
             seedExistingParticipants()
             try {
                 if (hadMic) lp.setMicrophoneEnabled(true)
-                if (hadCam && cameraAllowed()) lp.setCameraEnabled(true)
+                if (hadCam && cameraAllowed()) { lp.setCameraEnabled(true); applyPublishBitrates() }
                 notifyLocalVideoChanged()
             } catch (t: Throwable) { debug("error: republish after relay rejoin ${t.javaClass.simpleName}: ${t.message}"); eventHandler?.onError(t) }
         }
@@ -1095,6 +1110,8 @@ class AppEngine private constructor(
         if (!isJoined) preJoinMic = on
         if (on) {
             mixer.micMuted = false
+            // Call mode before the recorder opens, so echo cancellation is engaged.
+            updateListeningMode()
             room.localParticipant.setMicrophoneEnabled(true)
         } else if (mixer.currentState != AppMusicState.STOPPED) {
             // Music is playing: keep the capture track alive and silence the voice.
@@ -1104,6 +1121,20 @@ class AppEngine private constructor(
             mixer.micMuted = false
             muteMicrophoneTrack()
         }
+        updateListeningMode()
+    }
+
+    private fun keepAliveAllowed() = options.audio.audioKeepAlive && DeviceTelemetry.current.audioKeepAlive && MicCapture.flag("commkeepalive", true)
+
+    /**
+     * AppAudioOptions.mediaModeWhileListening: normal media mode while the
+     * microphone is off and no music is playing, call mode otherwise.
+     */
+    private fun updateListeningMode() {
+        if (!options.audio.mediaModeWhileListening || audioScenario != AppAudioScenario.MEDIA || !isJoined) return
+        val listening = !micWanted && mixer.currentState == AppMusicState.STOPPED
+        SharedAudio.setListeningMedia(appContext, listening)
+        if (SharedAudio.listeningMedia) keepAlive.stop() else keepAlive.start(keepAliveAllowed())
     }
 
     /** Whether you asked for the microphone to be on (what a mic button should show). */
@@ -1171,6 +1202,8 @@ class AppEngine private constructor(
         SharedAudio.preferSpeaker = on
         debug("speakerphone=$on (active=${SharedAudio.activeScenario != null})")
         if (SharedAudio.activeScenario != null) SharedAudio.reapply(appContext)
+        // The earpiece needs call mode; the loudspeaker may go back to listening mode.
+        updateListeningMode()
     }
 
     /** Whether the loudspeaker is the chosen phone output (a headset still wins when connected). */
@@ -1234,6 +1267,7 @@ class AppEngine private constructor(
     fun setVideoConfig(config: AppVideoConfig) = launchSafely {
         val previous = videoConfig
         videoConfig = config
+        bitratesAppliedFor = null
         val ro = roomOptions(options.copy(video = config))
         val lp = room.localParticipant
         lp.videoTrackCaptureDefaults = ro.videoTrackCaptureDefaults ?: lp.videoTrackCaptureDefaults
@@ -1272,6 +1306,7 @@ class AppEngine private constructor(
         lp.unpublishTrack(track)
         if (!wasOn) { debug("republish camera: camera was off, left off"); return }
         lp.setCameraEnabled(true)
+        applyPublishBitrates()
         // The publication list updates a moment after setCameraEnabled returns.
         var published = false
         for (i in 0 until 20) {
@@ -1511,6 +1546,47 @@ class AppEngine private constructor(
         if (viewerReports.onReport(now, viewer, room.remoteParticipants.size)) {
             fallBack(CodecHealth.REASON_VIEWERS)
         }
+    }
+
+    @Volatile private var bitratesAppliedFor: String? = null
+    @Volatile private var startBitrateSet = false
+    @Volatile private var lastEstimateSavedAt = 0L
+
+    /**
+     * AppVideoConfig.minBitrate on the camera's sender and, once per join,
+     * the start of the bandwidth estimate (startBitrate, else the last
+     * estimate this phone measured). Runs after each camera publish and on
+     * every stats tick until it has gone through for the current track.
+     */
+    private fun applyPublishBitrates() {
+        val track = localVideoTrack as? com.applooma.rtc.transport.room.track.LocalVideoTrack ?: return
+        val id = try { track.rtcTrack.id() } catch (_: Throwable) { return }
+        if (id == bitratesAppliedFor) return
+        val cfg = videoConfig
+        val v = resolveVideo(cfg)
+        val floor = PublishBitrate.floor(cfg.minBitrate, v.maxBitrate)
+        if (floor != null) {
+            val sender = TrackAccess.sender(track, room) ?: return
+            try {
+                val params = sender.parameters
+                if (params.encodings.isEmpty()) return
+                val top = params.encodings.maxByOrNull { it.maxBitrateBps ?: Int.MAX_VALUE }
+                params.encodings.forEach { e -> if (params.encodings.size == 1 || e === top) e.minBitrateBps = floor }
+                val ok = sender.setParameters(params)
+                log("encoder params min=${floor / 1000}kbps layers=${params.encodings.size} ok=$ok")
+                if (!ok) return
+            } catch (t: Throwable) { log("encoder min bitrate failed: $t"); return }
+        }
+        if (!startBitrateSet) {
+            val pc = TrackAccess.publisherConnection(room) ?: return
+            val net = PublishBitrate.networkKind(appContext)
+            val (kbps, at) = PublishBitrate.remembered(appContext, net)
+            val start = PublishBitrate.start(cfg.startBitrate, kbps, at, System.currentTimeMillis(), floor ?: 0, v.maxBitrate)
+            val ok = try { pc.setBitrate(null, start, null) } catch (t: Throwable) { log("start bitrate failed: $t"); false }
+            log("start bitrate ${start / 1000}kbps (${if (cfg.startBitrate > 0) "app" else if (kbps > 0) "remembered ${kbps}kbps on $net" else "default"}) ok=$ok")
+            startBitrateSet = true
+        }
+        bitratesAppliedFor = id
     }
 
     /** Bitrate / degradation straight on the sender: no republish, no renegotiation. */
@@ -2104,6 +2180,7 @@ class AppEngine private constructor(
     private var lastLocalTrack: VideoTrack? = null
     private var lastLocalRtc: org.webrtc.VideoTrack? = null
     private var joinStartedAt = 0L
+    @Volatile private var joinConnectedMs = -1L
     private val firstFrameSeen = HashSet<String>()
     private fun elapsedSinceJoin() = if (joinStartedAt == 0L) 0L else System.currentTimeMillis() - joinStartedAt
 
@@ -2194,15 +2271,18 @@ class AppEngine private constructor(
     val publishedCodec: String get() = resolveCodec(options.video.codec)
 
     /** Fires onFirstRemoteVideoFrame once per remote user per join, then detaches. */
-    private inner class FirstFrameSink(private val uid: String, private val track: VideoTrack) : org.webrtc.VideoSink {
+    private inner class FirstFrameSink(private val uid: String, private val track: VideoTrack, private val subscribedMs: Long = elapsedSinceJoin()) : org.webrtc.VideoSink {
         private val done = java.util.concurrent.atomic.AtomicBoolean(false)
         fun start() { try { track.addRenderer(this) } catch (_: Throwable) {} }
         override fun onFrame(frame: org.webrtc.VideoFrame) {
             if (!done.compareAndSet(false, true)) return
             val ms = elapsedSinceJoin()
             Thread { try { track.removeRenderer(this) } catch (_: Throwable) {} }.start()
+            val timings = AppFirstFrameTimings(joinConnectedMs, subscribedMs, ms)
+            debug("first frame uid=$uid connected=${timings.connectedMs}ms subscribed=${timings.videoSubscribedMs}ms frame=${timings.firstFrameMs}ms")
             onMain {
                 eventHandler?.onFirstRemoteVideoFrame(uid, ms)
+                eventHandler?.onFirstRemoteVideoFrameTimings(uid, timings)
                 eventHandler?.onConnectionStage(AppConnectionStage.FIRST_REMOTE_VIDEO_FRAME, uid, ms)
             }
         }
@@ -2221,6 +2301,7 @@ class AppEngine private constructor(
             var prevBytesOut = 0L; var prevBytesIn = 0L; var prevAt = System.currentTimeMillis()
             while (isActive && isJoined) {
                 delay(2000)
+                applyPublishBitrates()
                 try {
                     val reports = listOf(rtcStats(publisher = true), rtcStats(publisher = false))
                     var rtt = -1; var outLost = 0L; var outSent = 0L; var inLost = 0L; var inRecv = 0L; var bytesOut = 0L; var bytesIn = 0L
@@ -2283,6 +2364,11 @@ class AppEngine private constructor(
             .filter { it.type == "candidate-pair" && (it.members["nominated"] as? Boolean) == true }
             .mapNotNull { (it.members["availableOutgoingBitrate"] as? Number)?.toInt() }
             .maxOrNull()?.div(1000) ?: -1
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastEstimateSavedAt > 10_000 && PublishBitrate.worthRemembering(lastAvailableOutKbps, video.isNotEmpty())) {
+            lastEstimateSavedAt = nowMs
+            PublishBitrate.remember(appContext, PublishBitrate.networkKind(appContext), lastAvailableOutKbps, nowMs)
+        }
         val bytes = video.sumOf { (it.members["bytesSent"] as? Number)?.toLong() ?: 0L }
         val kbps = if (lastVideoBytes > 0) (((bytes - lastVideoBytes).coerceAtLeast(0) * 8) / secs / 1000).toInt() else 0
         lastVideoBytes = bytes

@@ -116,12 +116,23 @@ data class AppVideoConfig @JvmOverloads constructor(
     val degradation: AppVideoDegradation = AppVideoDegradation.AUTO,
     /**
      * Floor on the encoder's bitrate in bits per second; 0 = engine default.
-     * Reserved: the engine exposes no per-sender minimum on Android today, so
-     * the value is kept but does not change what is sent. Since 0.4.10.
+     * Applied on the camera's sender since 0.9.3 (before that it was kept but
+     * had no effect). Above what the network carries the encoder still sends
+     * this much and packets are lost, so keep it modest: about 1_200_000 for
+     * 720p. Since 0.4.10.
      */
     val minBitrate: Int = 0,
     /** The overall tuning; see [AppVideoMode]. Since 0.4.11. */
     val mode: AppVideoMode = AppVideoMode.STABLE_HD,
+    /**
+     * Where the bandwidth estimate starts when the camera is published, in
+     * bits per second. 0 (default) = the last estimate this phone measured
+     * (kept for 7 days), or 800_000 when there is none, never above
+     * [maxBitrate]. A higher start reaches HD in seconds instead of ramping up
+     * from a few hundred kbps; the estimate still falls at once if the link
+     * cannot carry it. Since 0.9.3.
+     */
+    val startBitrate: Int = 0,
 )
 
 /** Which of your simulcast layers the numbers in [AppVideoQualityInfo] describe. */
@@ -221,6 +232,16 @@ data class AppAudioOptions @JvmOverloads constructor(
      * Since 0.9.1.
      */
     val releaseMicrophoneOnMute: Boolean = false,
+    /**
+     * For audiences in the MEDIA scenario. On: while your microphone is off,
+     * the phone plays in normal media mode, so remote audio comes from the
+     * loudspeaker (or headset) like any video app, also on phones that keep
+     * call-mode audio on the earpiece. Turning the microphone on switches to
+     * call mode with echo cancellation; turning it off goes back. Off
+     * (default): call mode for the whole channel. An explicit earpiece
+     * choice keeps call mode. Since 0.9.3.
+     */
+    val mediaModeWhileListening: Boolean = false,
 ) {
     /** The mode in force once [noiseSuppression] and [noiseSuppressionMode] are combined. */
     val effectiveNoiseSuppression: AppNoiseSuppression
@@ -380,6 +401,14 @@ data class AppEngineOptions @JvmOverloads constructor(
      * join. 0 reports the leave at once. Since 0.9.0.
      */
     val remoteLeaveGraceMs: Long = 20_000,
+    /**
+     * How long the direct connection to the media server may take before the
+     * SDK gives up on it (and, with [cloudProxy] AUTO, retries through the
+     * cloud proxy), in milliseconds. 2000..15000, default 5000. Lower it on
+     * networks where direct connections often hang; raise it on very slow
+     * links. Since 0.9.3.
+     */
+    val connectTimeoutMs: Long = 5_000,
     /**
      * Experimental, for local testing only; do not ship with this on. Allows
      * hardware H.264 on Codec2 encoders (MediaTek, newer Qualcomm) that are
@@ -779,6 +808,11 @@ abstract class AppEventHandler {
     open fun onLocalVideoChanged() {}
     /** The first decoded frame of a remote user's camera reached your screen. `elapsedMs` counts from joinChannel. */
     open fun onFirstRemoteVideoFrame(uid: String, elapsedMs: Long) {}
+    /**
+     * The same moment as [onFirstRemoteVideoFrame], with where the time went.
+     * See [AppFirstFrameTimings]. Since 0.9.3.
+     */
+    open fun onFirstRemoteVideoFrameTimings(uid: String, timings: AppFirstFrameTimings) {}
     /** A milestone on the way to picture, with elapsed ms since joinChannel — for measuring join latency. */
     open fun onConnectionStage(stage: AppConnectionStage, uid: String?, elapsedMs: Long) {}
     /** Per-remote-user media health, every two seconds while joined (see [AppRemoteStats]). */
@@ -1080,3 +1114,23 @@ class JoinAbandonedException internal constructor(cause: Throwable) :
 fun interface AppHistoryCallback {
     fun onResult(page: AppHistoryPage?, error: Throwable?)
 }
+
+/**
+ * Milliseconds from your joinChannel call to each step before a remote
+ * user's first video frame was drawn. A value is -1 when that step had
+ * already happened before you joined (for example the user was publishing
+ * before you connected, so [videoSubscribedMs] is when you subscribed).
+ *
+ * The gap between [videoSubscribedMs] and [firstFrameMs] is mostly the wait
+ * for the publisher's next key frame; between [connectedMs] and
+ * [videoSubscribedMs] it is the media connection and subscription.
+ * Since 0.9.3.
+ */
+data class AppFirstFrameTimings(
+    /** The signal connection was up and the room joined. */
+    val connectedMs: Long,
+    /** The user's camera track was subscribed (the stream arrived). */
+    val videoSubscribedMs: Long,
+    /** The first decoded frame reached your screen. */
+    val firstFrameMs: Long,
+)
