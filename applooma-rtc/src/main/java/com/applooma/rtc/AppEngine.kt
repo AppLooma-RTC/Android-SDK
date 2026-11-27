@@ -776,6 +776,7 @@ class AppEngine private constructor(
         @Suppress("NAME_SHADOWING") val wsUrl = if (options.smartRouting) SmartRoute.resolve(token, wsUrl) else wsUrl
         joinStartedAt = System.currentTimeMillis()
         joinConnectedMs = -1L
+        selfDuplicate.reset()
         bitratesAppliedFor = null
         startBitrateSet = false
         firstFrameSeen.clear()
@@ -985,6 +986,59 @@ class AppEngine private constructor(
             } catch (t: Throwable) { debug("error: republish after relay rejoin ${t.javaClass.simpleName}: ${t.message}"); eventHandler?.onError(t) }
         }
         return true
+    }
+
+    private val selfDuplicate = SelfDuplicate()
+    @Volatile private var selfRejoining = false
+
+    /**
+     * The server closed this session as DUPLICATE_IDENTITY right after our own
+     * reconnect (see SelfDuplicate): join again with the same token instead
+     * of telling the app the user was signed in elsewhere. The app sees
+     * RECONNECTING, then CONNECTED with onReconnected, like any reconnect.
+     */
+    private fun rejoinAfterSelfDuplicate() {
+        val url = joinWsUrl
+        val token = joinToken
+        val lp = room.localParticipant
+        val hadMic = micWanted
+        val hadCam = try { lp.isCameraEnabled() } catch (_: Throwable) { false }
+        debug("disconnected reason=DUPLICATE_IDENTITY right after our own reconnect; rejoining silently (mic=$hadMic camera=$hadCam)")
+        if (url == null || token == null) return
+        selfRejoining = true
+        rosterFrozen = true
+        setConnectionState(AppConnectionState.RECONNECTING, AppConnectionReason.NETWORK_LOST)
+        eventHandler?.onReconnecting()
+        scope.launch {
+            try {
+                try { room.disconnect() } catch (_: Throwable) {}
+                kotlinx.coroutines.delay(300)
+                connectWithProxy(url, token)
+            } catch (t: Throwable) {
+                selfRejoining = false
+                debug("silent rejoin failed: ${t.javaClass.simpleName}: ${t.message}")
+                Diagnostics.endSession("rejoin failed")
+                isJoined = false
+                rosterFrozen = false
+                cancelPendingLeaves()
+                users.clear()
+                setConnectionState(AppConnectionState.DISCONNECTED, AppConnectionReason.NETWORK_LOST)
+                eventHandler?.onDisconnected("DUPLICATE_IDENTITY")
+                return@launch
+            }
+            selfRejoining = false
+            debug("rejoined after DUPLICATE_IDENTITY localUid=$localUid")
+            rosterFrozen = false
+            resyncAfterReconnect()
+            try {
+                if (hadMic) lp.setMicrophoneEnabled(true)
+                if (hadCam && cameraAllowed()) { lp.setCameraEnabled(true); applyPublishBitrates() }
+                notifyLocalVideoChanged()
+            } catch (t: Throwable) { debug("error: republish after rejoin ${t.javaClass.simpleName}: ${t.message}"); eventHandler?.onError(t) }
+            setConnectionState(AppConnectionState.CONNECTED, AppConnectionReason.NETWORK_RESTORED)
+            eventHandler?.onReconnected()
+            eventHandler?.onUsersResynced(users.values.toList())
+        }
     }
 
     private suspend fun connectWithProxy(wsUrl: String, token: String, epoch: Long = joinEpoch.get()) {
@@ -2541,12 +2595,13 @@ class AppEngine private constructor(
                         else (event.participant as? RemoteParticipant)?.let { p -> eventHandler?.onUserMediaChanged(userFor(p), p.isCameraEnabled(), p.isMicrophoneEnabled()) }
                     is RoomEvent.LocalTrackSubscribed -> if (event.publication.track is VideoTrack) notifyLocalVideoChanged()
                     is RoomEvent.Reconnecting -> {
-                        debug("reconnecting"); rosterFrozen = true; Diagnostics.reconnecting()
+                        debug("reconnecting"); rosterFrozen = true; Diagnostics.reconnecting(); selfDuplicate.onReconnectActivity()
                         setConnectionState(AppConnectionState.RECONNECTING, AppConnectionReason.NETWORK_LOST)
                         eventHandler?.onReconnecting()
                     }
                     is RoomEvent.Reconnected -> {
                         debug("reconnected")
+                        selfDuplicate.onReconnectActivity()
                         rosterFrozen = false
                         resyncAfterReconnect()
                         setConnectionState(AppConnectionState.CONNECTED, AppConnectionReason.NETWORK_RESTORED)
@@ -2557,6 +2612,10 @@ class AppEngine private constructor(
                         // Our own teardown of the failed direct attempt before the
                         // cloud-proxy retry; the app must not see a disconnect.
                         debug("disconnect of the failed direct attempt ignored (retrying through the cloud proxy)")
+                    } else if (selfRejoining) {
+                        debug("disconnect during the silent rejoin ignored")
+                    } else if (event.reason?.name == "DUPLICATE_IDENTITY" && isJoined && selfDuplicate.shouldRejoin()) {
+                        rejoinAfterSelfDuplicate()
                     } else {
                         debug("disconnected reason=${event.reason?.name} error=${event.error}")
                         Diagnostics.endSession("disconnected")
