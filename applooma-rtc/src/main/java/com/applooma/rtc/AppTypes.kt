@@ -116,7 +116,7 @@ data class AppVideoConfig @JvmOverloads constructor(
     val degradation: AppVideoDegradation = AppVideoDegradation.AUTO,
     /**
      * Floor on the encoder's bitrate in bits per second; 0 = engine default.
-     * Applied on the camera's sender since 0.9.3 (before that it was kept but
+     * Applied on the camera's sender since 1.0.0 (before that it was kept but
      * had no effect). Above what the network carries the encoder still sends
      * this much and packets are lost, so keep it modest: about 1_200_000 for
      * 720p. Since 0.4.10.
@@ -130,7 +130,7 @@ data class AppVideoConfig @JvmOverloads constructor(
      * (kept for 7 days), or 800_000 when there is none, never above
      * [maxBitrate]. A higher start reaches HD in seconds instead of ramping up
      * from a few hundred kbps; the estimate still falls at once if the link
-     * cannot carry it. Since 0.9.3.
+     * cannot carry it. Since 1.0.0.
      */
     val startBitrate: Int = 0,
 )
@@ -239,7 +239,7 @@ data class AppAudioOptions @JvmOverloads constructor(
      * call-mode audio on the earpiece. Turning the microphone on switches to
      * call mode with echo cancellation; turning it off goes back. Off
      * (default): call mode for the whole channel. An explicit earpiece
-     * choice keeps call mode. Since 0.9.3.
+     * choice keeps call mode. Since 1.0.0.
      */
     val mediaModeWhileListening: Boolean = false,
     /**
@@ -248,7 +248,7 @@ data class AppAudioOptions @JvmOverloads constructor(
      * (HD_VOICE: 128, 64, 32, 20 kbps). It also caps HD_VOICE at 64 kbps
      * with three or four open microphones in the room and 48 kbps with five
      * or more, because every listener receives all of them. On by default;
-     * false keeps the profile's bitrate at all times. Since 0.9.3.
+     * false keeps the profile's bitrate at all times. Since 1.0.0.
      */
     val adaptiveBitrate: Boolean = true,
 ) {
@@ -415,7 +415,7 @@ data class AppEngineOptions @JvmOverloads constructor(
      * SDK gives up on it (and, with [cloudProxy] AUTO, retries through the
      * cloud proxy), in milliseconds. 2000..15000, default 5000. Lower it on
      * networks where direct connections often hang; raise it on very slow
-     * links. Since 0.9.3.
+     * links. Since 1.0.0.
      */
     val connectTimeoutMs: Long = 5_000,
     /**
@@ -426,7 +426,7 @@ data class AppEngineOptions @JvmOverloads constructor(
      * [AppEventHandler.onFallbackStateChanged], so the app can show "weak
      * network, audio only". Calling [AppEngine.setRemoteSubscribeFallback] or
      * [AppEngine.setLocalPublishFallback] (with any value, NONE included)
-     * replaces this for that direction. Default true. Since 0.9.3.
+     * replaces this for that direction. Default true. Since 1.0.0.
      */
     val voiceFirst: Boolean = true,
     /**
@@ -556,7 +556,7 @@ data class AppStats(
     val downloadBitrate: Int,
     /**
      * The media server's rating, lowered when this phone measures worse: loss,
-     * round-trip time or voices breaking up. Before 0.9.3 it was the server's
+     * round-trip time or voices breaking up. Before 1.0.0 it was the server's
      * rating alone, which often stayed GOOD through heavy loss.
      */
     val quality: AppNetworkQuality,
@@ -835,7 +835,7 @@ abstract class AppEventHandler {
     open fun onFirstRemoteVideoFrame(uid: String, elapsedMs: Long) {}
     /**
      * The same moment as [onFirstRemoteVideoFrame], with where the time went.
-     * See [AppFirstFrameTimings]. Since 0.9.3.
+     * See [AppFirstFrameTimings]. Since 1.0.0.
      */
     open fun onFirstRemoteVideoFrameTimings(uid: String, timings: AppFirstFrameTimings) {}
     /** A milestone on the way to picture, with elapsed ms since joinChannel — for measuring join latency. */
@@ -1149,7 +1149,7 @@ fun interface AppHistoryCallback {
  * The gap between [videoSubscribedMs] and [firstFrameMs] is mostly the wait
  * for the publisher's next key frame; between [connectedMs] and
  * [videoSubscribedMs] it is the media connection and subscription.
- * Since 0.9.3.
+ * Since 1.0.0.
  */
 data class AppFirstFrameTimings(
     /** The signal connection was up and the room joined. */

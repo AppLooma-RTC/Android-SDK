@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "com.applooma"
-version = "0.9.3"
+version = "1.0.0"
 
 android {
     namespace = "com.applooma.rtc"

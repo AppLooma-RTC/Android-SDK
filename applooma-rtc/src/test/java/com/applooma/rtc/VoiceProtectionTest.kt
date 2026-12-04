@@ -25,8 +25,9 @@ class VoiceProtectionTest {
     @Test fun severeLossDropsTwoStepsAtOnceAndEndsAtTheFloor() {
         val c = VoiceBitrateController(128_000)
         assertEquals(32_000, c.onSample(0, s(0.3f)))
-        assertEquals(20_000, c.onSample(2000, s(0.3f)))
+        assertEquals(32_000, c.onSample(2000, s(0.3f))) // the queue is still draining
         assertEquals(20_000, c.onSample(4000, s(0.3f)))
+        assertEquals(20_000, c.onSample(8000, s(0.3f)))
     }
 
     @Test fun ballooningRoundTripStepsDownButAFarServerDoesNot() {

@@ -32,6 +32,7 @@ internal class VoiceBitrateController(val full: Int, music: Boolean = false) {
     private val ladder: List<Int> = (listOf(full) + (if (music) MUSIC_STEPS else VOICE_STEPS).filter { it < full })
     private var step = 0
     private var badInRow = 0
+    private var droppedAt = -1L
     private var cleanSince = -1L
     /** Per step: when it last failed and how long to stay below it. */
     private val failedAt = LongArray(ladder.size) { -1L }
@@ -52,12 +53,15 @@ internal class VoiceBitrateController(val full: Int, music: Boolean = false) {
         val bad = loss >= BAD_LOSS || (queueing && s.rttFresh) || crowded
         if (queueing && !bad) return current // wait for the next measurement
         val clean = s.uploadLoss != null && loss <= CLEAN_LOSS && !queueing && !crowded
+        // Right after a step down the old bitrate's queue is still draining; judge the new one after that.
+        if (bad && droppedAt >= 0 && nowMs - droppedAt < SETTLE_MS) { cleanSince = -1L; return current }
         if (bad) {
             cleanSince = -1L
             badInRow++
             if (step < ladder.lastIndex && (severe || badInRow >= 2)) {
                 avoidMs[step] = if (failedAt[step] >= 0 && nowMs - failedAt[step] < avoidMs[step] + RELAPSE_MS) minOf(avoidMs[step] * 2, MAX_AVOID_MS) else AVOID_MS
                 failedAt[step] = nowMs
+                droppedAt = nowMs
                 step = if (severe) minOf(step + 2, ladder.lastIndex) else step + 1
                 badInRow = 0
             }
@@ -87,6 +91,7 @@ internal class VoiceBitrateController(val full: Int, music: Boolean = false) {
         const val CLEAN_LOSS = 0.02f
         const val HIGH_RTT_MS = 500
         const val CLIMB_MS = 10_000L
+        const val SETTLE_MS = 3_500L
         const val AVOID_MS = 60_000L
         const val MAX_AVOID_MS = 480_000L
         /** Failing again this soon after a retry counts as the same weak link. */

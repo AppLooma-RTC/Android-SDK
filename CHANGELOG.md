@@ -1,6 +1,6 @@
 # Changelog
 
-## rtc-android 0.9.3 — unreleased
+## rtc-android 1.0.0 — unreleased
 
 From the Probashi Live / Cute Live report of 25 Nov and City Live on 27 Nov.
 
