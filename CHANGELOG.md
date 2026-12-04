@@ -1,8 +1,8 @@
 # Changelog
 
-## rtc-android 1.0.0 — unreleased
+## rtc-android 1.0.0 — 2026-12-05
 
-From the Probashi Live / Cute Live report of 25 Nov and City Live on 27 Nov.
+Calls that hold on weak and changing networks, from what developers reported in November.
 
 - Users are no longer taken out of a room by their own reconnect. When the server asked a struggling phone to reconnect (a negotiation that timed out in a busy multi-host room, a dropped link), the phone joined again and the server closed its old session as `DUPLICATE_IDENTITY`; that close reached the app as `onDisconnected("DUPLICATE_IDENTITY")` and the app treated it as "signed in elsewhere". Within 30 s of its own reconnect the SDK now rejoins silently with the same token (at most 3 times in 10 minutes, so a real second device still wins): the app sees `onReconnecting` → `onReconnected`, the microphone and camera come back as they were.
 - Back in the room after a longer loss of network. Without any network the reconnect used to give up after about 38 s and the user was out, even when the network came back a moment later; in about one of four tests it hung and never came back. The SDK now waits for the phone's network and joins again with the same token, with the microphone and camera as they were, for `AppEngineOptions.reconnectTimeoutMs` (default 120 000, at most 600 000) after the connection was lost. **Behaviour change:** `onDisconnected` after a lost network comes later (about two minutes instead of 38 s) with the reason `NETWORK_LOST` instead of `UNKNOWN_REASON`; show "Reconnecting…" from `onReconnecting`, and call `leaveChannel()` if the user wants out earlier.

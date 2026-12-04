@@ -9,7 +9,7 @@ package com.applooma.rtc
  * with the same identity and the server closes the old session with
  * DUPLICATE_IDENTITY. That close could reach the phone and end the new
  * session too, and apps treat DUPLICATE_IDENTITY as "signed in elsewhere" and
- * take the user out of the room (City Live, 27 Nov: 109 in one room in six
+ * take the user out of the room (seen 109 times in one room in six
  * hours). Seen within [WINDOW_MS] of our own reconnect, it is ours: the
  * engine rejoins silently, at most [MAX_REJOINS] times in [BUDGET_MS], so a
  * real second device still wins.
