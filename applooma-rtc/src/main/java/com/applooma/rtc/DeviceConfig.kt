@@ -28,6 +28,8 @@ internal data class DeviceVideoConfig(
     val diagEnabled: Boolean = false,
     /** False when the server turns the audio keep-alive off for this model (`audio.keepAlive: false`). */
     val audioKeepAlive: Boolean = true,
+    /** False when the server turns the adaptive voice bitrate and voice-first video off (`audio.adaptive: false`). */
+    val voiceProtection: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_TTL_S = 3600L
@@ -41,7 +43,8 @@ internal data class DeviceVideoConfig(
             val ttl = (root["ttlSeconds"] as? Number)?.toLong()?.takeIf { it > 0 } ?: DEFAULT_TTL_S
             val diag = (root["diag"] as? Map<*, *>)?.get("enabled") == true
             val keepAlive = (root["audio"] as? Map<*, *>)?.get("keepAlive") != false
-            val v = root["video"] as? Map<*, *> ?: return DeviceVideoConfig(ttlSeconds = ttl, diagEnabled = diag, audioKeepAlive = keepAlive)
+            val adaptive = (root["audio"] as? Map<*, *>)?.get("adaptive") != false
+            val v = root["video"] as? Map<*, *> ?: return DeviceVideoConfig(ttlSeconds = ttl, diagEnabled = diag, audioKeepAlive = keepAlive, voiceProtection = adaptive)
             fun codec(key: String) = (v[key] as? String)?.lowercase()?.takeIf { it in CODECS }
             fun positive(key: String) = (v[key] as? Number)?.toInt()?.takeIf { it > 0 } ?: 0
             return DeviceVideoConfig(
@@ -57,6 +60,7 @@ internal data class DeviceVideoConfig(
                 ttlSeconds = ttl,
                 diagEnabled = diag,
                 audioKeepAlive = keepAlive,
+                voiceProtection = adaptive,
             )
         }
     }

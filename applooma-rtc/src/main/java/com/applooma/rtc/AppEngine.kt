@@ -1333,6 +1333,8 @@ class AppEngine private constructor(
         val resize = now.height != was.height || now.fps != was.fps
         val encoderOnly = now.maxBitrate != was.maxBitrate || now.degradation != was.degradation
         videoLoadReset()
+        val lowered = localFallbackBitrate != null
+        restorePublishBitrate()
         log("setVideoConfig ${was.height}p${was.fps}/${was.maxBitrate / 1000}kbps -> ${now.height}p${now.fps}/${now.maxBitrate / 1000}kbps republish=$republish resize=$resize encoder=$encoderOnly")
         if (republish) {
             republishCamera(track)
@@ -1341,6 +1343,7 @@ class AppEngine private constructor(
             if (encoderOnly && !applyEncoderParams(track, was.maxBitrate, now.maxBitrate, now.degradation)) {
                 log("encoder parameters not reachable; bitrate applies at the next publish")
             }
+            if (lowered) lowerPublishBitrate()
         }
         notifyLocalVideoChanged()
     }
@@ -1652,6 +1655,11 @@ class AppEngine private constructor(
             params.encodings.forEach { e ->
                 val cur = e.maxBitrateBps
                 e.maxBitrateBps = if (single || cur == null || oldMax <= 0) newMax else (cur.toLong() * newMax / oldMax).toInt()
+            }
+            // The floor follows, or the engine refuses a maximum below it.
+            val topMax = params.encodings.maxOfOrNull { it.maxBitrateBps ?: 0 } ?: 0
+            params.encodings.forEach { e ->
+                if (single || e.maxBitrateBps == topMax) e.minBitrateBps = PublishBitrate.floor(videoConfig.minBitrate, topMax)
             }
             degradationOf(degradation)?.let { params.degradationPreference = it }
             val ok = sender.setParameters(params)
@@ -1973,7 +1981,7 @@ class AppEngine private constructor(
         for (u in users.values) {
             val uid = u.uid
             val pub = u.raw.videoTrackPublications.firstOrNull()?.first as? RemoteTrackPublication
-            val live = pub != null && !pub.muted && uid in shown && uid !in videoDisabled
+            val live = pub != null && !pub.muted && uid in shown && uid !in videoDisabled && uid !in fallbackHidden
             val fps = remote.firstOrNull { it.uid == uid }?.videoFps ?: 0
             if (!live || fps > 0) { stallSince.remove(uid); continue }
             val since = stallSince.getOrPut(uid) { now }
@@ -2358,11 +2366,15 @@ class AppEngine private constructor(
                 applyPublishBitrates()
                 try {
                     val reports = listOf(rtcStats(publisher = true), rtcStats(publisher = false))
+                    var rttResponses = 0L
                     var rtt = -1; var outLost = 0L; var outSent = 0L; var inLost = 0L; var inRecv = 0L; var bytesOut = 0L; var bytesIn = 0L
                     reports.flatMap { it?.statsMap?.values ?: emptyList() }.forEach { s ->
                         val m = s.members
                         when (s.type) {
-                            "candidate-pair" -> if (m["state"] == "succeeded" && m["currentRoundTripTime"] != null) rtt = ((m["currentRoundTripTime"] as Double) * 1000).toInt()
+                            "candidate-pair" -> if (m["state"] == "succeeded" && m["currentRoundTripTime"] != null) {
+                                rtt = ((m["currentRoundTripTime"] as Double) * 1000).toInt()
+                                rttResponses += (m["responsesReceived"] as? Number)?.toLong() ?: 0
+                            }
                             "outbound-rtp" -> { bytesOut += (m["bytesSent"] as? Number)?.toLong() ?: 0; outSent += (m["packetsSent"] as? Number)?.toLong() ?: 0 }
                             "remote-inbound-rtp" -> outLost += (m["packetsLost"] as? Number)?.toLong() ?: 0
                             "inbound-rtp" -> { bytesIn += (m["bytesReceived"] as? Number)?.toLong() ?: 0; inRecv += (m["packetsReceived"] as? Number)?.toLong() ?: 0; inLost += (m["packetsLost"] as? Number)?.toLong() ?: 0 }
@@ -2372,21 +2384,30 @@ class AppEngine private constructor(
                     val secs = ((now - prevAt) / 1000.0).coerceAtLeast(0.5)
                     val dOutSent = (outSent - prevOutSent).coerceAtLeast(0); val dOutLost = (outLost - prevOutLost).coerceAtLeast(0)
                     val dInRecv = (inRecv - prevInRecv).coerceAtLeast(0); val dInLost = (inLost - prevInLost).coerceAtLeast(0)
-                    val stats = AppStats(
+                    val measured = AppStats(
                         rttMs = rtt,
                         uploadLoss = if (dOutSent + dOutLost > 0) dOutLost.toFloat() / (dOutSent + dOutLost) else 0f,
                         downloadLoss = if (dInRecv + dInLost > 0) dInLost.toFloat() / (dInRecv + dInLost) else 0f,
                         uploadBitrate = (((bytesOut - prevBytesOut).coerceAtLeast(0) * 8) / secs).toInt(),
                         downloadBitrate = (((bytesIn - prevBytesIn).coerceAtLeast(0) * 8) / secs).toInt(),
-                        quality = qualityOf(room.localParticipant.connectionQuality),
+                        quality = AppNetworkQuality.UNKNOWN,
                     )
+                    val voices = concealment.onSample(heardVoices(reports[1]))
+                    val heard = ConcealmentMeter.typical(voices)
+                    val serverQuality = qualityOf(room.localParticipant.connectionQuality)
+                    // The fallbacks judge each direction by itself and keep using the server's label.
+                    val stats = measured.copy(quality = HonestQuality.of(serverQuality, maxOf(measured.uploadLoss, measured.downloadLoss), rtt, heard))
                     prevOutSent = outSent; prevOutLost = outLost; prevInRecv = inRecv; prevInLost = inLost; prevBytesOut = bytesOut; prevBytesIn = bytesIn; prevAt = now
                     eventHandler?.onStats(stats)
                     if (now - lastDiagStatsAt >= 10_000) {
                         lastDiagStatsAt = now
-                        log("stats rtt=${stats.rttMs}ms up=${stats.uploadBitrate / 1000}kbps down=${stats.downloadBitrate / 1000}kbps lossUp=${(stats.uploadLoss * 100).toInt()}% lossDown=${(stats.downloadLoss * 100).toInt()}% quality=${stats.quality} remotes=${room.remoteParticipants.size}")
+                        log("stats rtt=${stats.rttMs}ms up=${stats.uploadBitrate / 1000}kbps down=${stats.downloadBitrate / 1000}kbps lossUp=${(stats.uploadLoss * 100).toInt()}% lossDown=${(stats.downloadLoss * 100).toInt()}% quality=${stats.quality} server=$serverQuality voice=${voiceKbps()}kbps heardBroken=${heard?.let { (it * 100).toInt() } ?: -1}% remotes=${room.remoteParticipants.size}")
                     }
-                    applyFallbacks(stats)
+                    applyFallbacks(measured.copy(quality = serverQuality))
+                    val rttFresh = rtt > 0 && rttResponses != lastRttResponses
+                    if (rttFresh) { lastRtt = rtt; lastRttAt = now; lastRttResponses = rttResponses }
+                    // A drowning link often misses a measurement; the last one still holds for a few seconds.
+                    protectVoice(reports[0], voices, if (rtt <= 0 && now - lastRttAt < 8_000) lastRtt else rtt, rttFresh, measured.downloadLoss, serverQuality)
                     // What our own camera is sending: the top simulcast layer
                     // that carries frames, reported only when it changes.
                     if (localVideoTrack != null) reportLocalQuality(reports[0], secs) else { lastQuality = null; lastVideoBytes = 0L }
@@ -2453,6 +2474,125 @@ class AppEngine private constructor(
             log("video out ${q.width}x${q.height} ${q.fps}fps ${q.bitrateKbps}kbps layer=${q.layer} limit=${q.reason} uplinkEstimate=${lastAvailableOutKbps}kbps")
             eventHandler?.onVideoQualityChanged(q)
         }
+    }
+
+    /* Voice protection: adaptive microphone bitrate and voice before video (VoiceProtection.kt). */
+
+    private val concealment = ConcealmentMeter()
+    private var voiceControl = VoiceBitrateController(profileSettings.bitrate, profileSettings.profile == AppAudioProfile.MUSIC)
+    /** Bitrate on the microphone's sender as last seen, for the log. */
+    private var voiceApplied = 0
+    private var micSent = 0L; private var micLost = 0L; private var micReports = -1L; private var micStatsId: String? = null
+    private val heardGuard = VoiceGuard()
+    private val sentGuard = VoiceGuard()
+    private var minRttSeen = Int.MAX_VALUE
+    private var lastRtt = -1
+    private var lastRttAt = 0L
+    private var lastRttResponses = -1L
+    private var cameraSince = 0L
+    /** The app chose a fallback itself for that direction; [AppEngineOptions.voiceFirst] stays out of it. */
+    private var appChoseSubscribe = false
+    private var appChosePublish = false
+
+    private fun voiceKbps(): Int = (if (voiceApplied > 0) voiceApplied else profileSettings.bitrate) / 1000
+
+    private fun resetVoiceProtection() {
+        concealment.reset(); heardGuard.reset(); sentGuard.reset()
+        voiceControl = VoiceBitrateController(profileSettings.bitrate, profileSettings.profile == AppAudioProfile.MUSIC)
+        voiceApplied = 0; micSent = 0L; micLost = 0L; micReports = -1L; micStatsId = null; minRttSeen = Int.MAX_VALUE; lastRtt = -1; lastRttAt = 0L; lastRttResponses = -1L; cameraSince = 0L
+    }
+
+    private fun heardVoices(report: org.webrtc.RTCStatsReport?): Map<String, HeardVoice> {
+        val out = HashMap<String, HeardVoice>()
+        report?.statsMap?.values?.forEach { st ->
+            val m = st.members
+            if (st.type != "inbound-rtp" || (m["kind"] ?: m["mediaType"]) != "audio") return@forEach
+            val total = (m["totalSamplesReceived"] as? Number)?.toLong() ?: return@forEach
+            val silent = (m["silentConcealedSamples"] as? Number)?.toLong() ?: 0L
+            val concealed = ((m["concealedSamples"] as? Number)?.toLong() ?: 0L) - silent
+            out[st.id] = HeardVoice(total, concealed.coerceAtLeast(0), (m["packetsReceived"] as? Number)?.toLong() ?: 0L)
+        }
+        return out
+    }
+
+    private fun localMic(): com.applooma.rtc.transport.room.track.LocalAudioTrack? = room.localParticipant.audioTrackPublications.firstNotNullOfOrNull { (pub, t) ->
+        (t as? com.applooma.rtc.transport.room.track.LocalAudioTrack)?.takeIf { pub.source == Track.Source.MICROPHONE }
+    }
+
+    /** Share of our voice packets lost since the last server report, or null when there is no new one. */
+    private fun micLoss(report: org.webrtc.RTCStatsReport?): Float? {
+        val stats = report?.statsMap?.values ?: return null
+        fun audio(type: String) = stats.firstOrNull { it.type == type && (it.members["kind"] ?: it.members["mediaType"]) == "audio" }
+        val out = audio("outbound-rtp") ?: return null
+        val back = audio("remote-inbound-rtp") ?: return null
+        val sent = (out.members["packetsSent"] as? Number)?.toLong() ?: return null
+        val lost = (back.members["packetsLost"] as? Number)?.toLong() ?: return null
+        val reports = (back.members["roundTripTimeMeasurements"] as? Number)?.toLong() ?: -1L
+        val first = micStatsId != out.id
+        val dSent = sent - micSent; val dLost = lost - micLost
+        if (!first && ((reports >= 0 && reports == micReports) || dSent < 40)) return null
+        micStatsId = out.id; micSent = sent; micLost = lost; micReports = reports
+        return if (first) null else (dLost.coerceAtLeast(0).toFloat() / dSent).coerceIn(0f, 1f)
+    }
+
+    private fun protectVoice(publisher: org.webrtc.RTCStatsReport?, voices: List<Float>, rtt: Int, rttFresh: Boolean, downloadLoss: Float, server: AppNetworkQuality) {
+        if (rtt > 0) minRttSeen = minOf(minRttSeen, rtt)
+        val allowed = DeviceTelemetry.current.voiceProtection
+        val now = System.currentTimeMillis()
+        val loss = micLoss(publisher)
+        val mic = localMic()
+        if (mic != null && options.audio.adaptiveBitrate && allowed && MicCapture.prop("debug.applooma.abitrate") == null) {
+            if (localVideoTrack == null) cameraSince = 0L else if (cameraSince == 0L) cameraSince = now
+            // Every camera starts bandwidth-limited while the estimate ramps up; that says nothing about the link.
+            val limited = if (cameraSince > 0 && now - cameraSince >= 20_000 && lastQuality?.reason == AppVideoQualityReason.BANDWIDTH) lastAvailableOutKbps.coerceAtLeast(0) else 0
+            applyVoiceBitrate(mic, voiceControl.onSample(now, VoiceSample(loss, rtt, limited, rttFresh)), loss, rtt)
+        }
+        if (!options.voiceFirst || !allowed) return
+        if (!appChoseSubscribe) {
+            val queueing = rtt >= VoiceBitrateController.HIGH_RTT_MS && rtt >= minRttSeen.toLong() * 2
+            val ownLinkPoor = queueing || server == AppNetworkQuality.POOR || server == AppNetworkQuality.LOST
+            val typical = ConcealmentMeter.typical(voices)
+            val watching = heardGuard.active || users.values.any { u -> u.uid !in videoDisabled && u.raw.videoTrackPublications.any { (it.first as? RemoteTrackPublication)?.subscribed == true } }
+            val change = if (watching) heardGuard.onSample(now, ConcealmentMeter.ours(voices, ownLinkPoor, downloadLoss), !queueing && (typical ?: 0f) <= VoiceGuard.CLEAN) else null
+            when (change) {
+                true -> { log("voice first: voices breaking up (${((typical ?: 0f) * 100).toInt()}%), remote video off"); eventHandler?.onFallbackStateChanged(false, AppFallbackOption.AUDIO_ONLY) }
+                false -> { restoreSubscribe(); log("voice first: remote video back"); eventHandler?.onFallbackStateChanged(false, subscribeState()) }
+                null -> {}
+            }
+            if (heardGuard.active) applySubscribeFallback(AppFallbackOption.AUDIO_ONLY)
+        }
+        if (!appChosePublish && (localVideoTrack != null || sentGuard.active)) {
+            when (sentGuard.onSample(now, (loss ?: 0f) >= VoiceGuard.BROKEN, loss != null && loss <= VoiceGuard.CLEAN)) {
+                true -> { log("voice first: our voice is losing ${((loss ?: 0f) * 100).toInt()}%, camera bitrate lowered"); eventHandler?.onFallbackStateChanged(true, AppFallbackOption.VIDEO_LOW_QUALITY) }
+                false -> { restorePublishBitrate(); log("voice first: camera bitrate back"); eventHandler?.onFallbackStateChanged(true, AppFallbackOption.NONE) }
+                null -> {}
+            }
+            // Re-applied when the camera was republished meanwhile.
+            if (sentGuard.active) lowerPublishBitrate()
+        }
+    }
+
+    private fun applyVoiceBitrate(mic: com.applooma.rtc.transport.room.track.LocalAudioTrack, adaptive: Int, loss: Float?, rtt: Int) {
+        var target = adaptive
+        if (profileSettings.profile == AppAudioProfile.HD_VOICE) {
+            val open = 1 + room.remoteParticipants.values.count { p -> p.audioTrackPublications.any { !it.first.muted } }
+            var cap = VoiceBitrateController.roomCap(open)
+            if (cap > 0 && mixer.currentState == AppMusicState.PLAYING) cap = maxOf(cap, 64_000)
+            if (cap > 0) target = minOf(target, cap)
+        }
+        try {
+            val sender = MicSender.of(mic, room) ?: return
+            val params = sender.parameters
+            if (params.encodings.isEmpty()) return
+            // Read from the sender, not remembered: a reconnect publishes the same track on a new sender at full bitrate.
+            val was = params.encodings.first().maxBitrateBps ?: profileSettings.bitrate
+            voiceApplied = was
+            if (target == was) return
+            params.encodings.forEach { it.maxBitrateBps = target }
+            val ok = sender.setParameters(params)
+            log("voice bitrate ${was / 1000} -> ${target / 1000}kbps loss=${loss?.let { (it * 100).toInt() } ?: -1}% rtt=${rtt}ms ok=$ok")
+            if (ok) voiceApplied = target
+        } catch (t: Throwable) { log("voice bitrate failed: $t") }
     }
 
     private suspend fun trackStats(track: Track?): org.webrtc.RTCStatsReport? {
@@ -2748,6 +2888,7 @@ class AppEngine private constructor(
     /** The publish fallback muted the camera and will unmute it. */
     private var localFallbackMuted = false
     private var localFallbackBitrate: Pair<Int, Int>? = null
+    private var localFallbackTrack: String? = null
 
     /**
      * What to give up on the video you receive when your downlink is poor for
@@ -2756,12 +2897,21 @@ class AppEngine private constructor(
      * AUDIO_ONLY stops receiving remote video. Everything comes back after
      * about 10 s of good network; video you turned off yourself stays off.
      * Reported by [AppEventHandler.onFallbackStateChanged] with isLocal false.
-     * Default NONE. Since 0.4.16.
+     * Default NONE; until you call this, [AppEngineOptions.voiceFirst] decides.
+     * Since 0.4.16.
      */
     fun setRemoteSubscribeFallback(option: AppFallbackOption) {
         latencyFallback = false
+        appChoseSubscribe = true
+        if (heardGuard.active) {
+            heardGuard.reset()
+            restoreSubscribe()
+            eventHandler?.onFallbackStateChanged(false, AppFallbackOption.NONE)
+        }
         setSubscribeFallback(option)
     }
+
+    private fun subscribeState() = if (downlinkPolicy.active) subscribeFallback else AppFallbackOption.NONE
 
     /** True while [AppAudienceLatency.STANDARD] (not the app) chose the subscribe fallback. */
     private var latencyFallback = false
@@ -2793,9 +2943,16 @@ class AppEngine private constructor(
      * about 4 s: VIDEO_LOW_QUALITY lowers the camera bitrate to 30 % (at
      * least 300 kbps), AUDIO_ONLY pauses the camera. Restored after about
      * 10 s of good network. Reported by [AppEventHandler.onFallbackStateChanged]
-     * with isLocal true. Default NONE. Since 0.4.16.
+     * with isLocal true. Default NONE; until you call this,
+     * [AppEngineOptions.voiceFirst] decides. Since 0.4.16.
      */
     fun setLocalPublishFallback(option: AppFallbackOption) {
+        appChosePublish = true
+        if (sentGuard.active) {
+            sentGuard.reset()
+            restorePublishBitrate()
+            eventHandler?.onFallbackStateChanged(true, AppFallbackOption.NONE)
+        }
         if (option == publishFallback) return
         if (uplinkPolicy.active) launchSafely { restorePublish() }
         uplinkPolicy.reset()
@@ -2811,7 +2968,7 @@ class AppEngine private constructor(
                 null -> {}
             }
             // Re-applied each tick so users who join during a fallback are covered too.
-            if (downlinkPolicy.active) applySubscribeFallback()
+            if (downlinkPolicy.active) applySubscribeFallback(subscribeFallback)
         }
         if (publishFallback != AppFallbackOption.NONE) {
             when (uplinkPolicy.onSample(now, FallbackPolicy.isPoor(stats.quality, stats.uploadLoss), FallbackPolicy.isGood(stats.quality, stats.uploadLoss))) {
@@ -2822,12 +2979,12 @@ class AppEngine private constructor(
         }
     }
 
-    private fun applySubscribeFallback() {
+    private fun applySubscribeFallback(option: AppFallbackOption) {
         users.values.forEach { u ->
             if (u.uid in videoDisabled) return@forEach
             u.raw.videoTrackPublications.forEach { (pub, _) ->
                 val rp = pub as? RemoteTrackPublication ?: return@forEach
-                when (subscribeFallback) {
+                when (option) {
                     AppFallbackOption.AUDIO_ONLY -> if (rp.subscribed) { rp.setSubscribed(false); fallbackHidden.add(u.uid) }
                     AppFallbackOption.VIDEO_LOW_QUALITY -> if (!rp.isAutoManaged) rp.setVideoQuality(VideoQuality.LOW)
                     AppFallbackOption.NONE -> {}
@@ -2854,11 +3011,7 @@ class AppEngine private constructor(
             AppFallbackOption.AUDIO_ONLY -> {
                 if (room.localParticipant.isCameraEnabled()) { room.localParticipant.setCameraEnabled(false); localFallbackMuted = true; notifyLocalVideoChanged() }
             }
-            AppFallbackOption.VIDEO_LOW_QUALITY -> {
-                val v = resolveVideo(videoConfig)
-                val low = maxOf(300_000, v.maxBitrate * 3 / 10)
-                if (low < v.maxBitrate && applyEncoderParams(track, v.maxBitrate, low, v.degradation)) localFallbackBitrate = v.maxBitrate to low
-            }
+            AppFallbackOption.VIDEO_LOW_QUALITY -> lowerPublishBitrate()
             AppFallbackOption.NONE -> {}
         }
     }
@@ -2866,14 +3019,40 @@ class AppEngine private constructor(
     private suspend fun restorePublish() {
         if (localFallbackMuted && isJoined) { localFallbackMuted = false; room.localParticipant.setCameraEnabled(true); notifyLocalVideoChanged() }
         localFallbackMuted = false
+        restorePublishBitrate()
+    }
+
+    /** The camera down to 30 % of its bitrate (at least 300 kbps), once per published track. */
+    private fun lowerPublishBitrate() {
+        val track = localVideoTrack as? com.applooma.rtc.transport.room.track.LocalVideoTrack ?: return
+        val id = try { track.rtcTrack.id() } catch (_: Throwable) { return }
+        if (stillLowered(track)) return
+        val v = resolveVideo(videoConfig)
+        val low = maxOf(300_000, v.maxBitrate * 3 / 10)
+        if (low < v.maxBitrate && applyEncoderParams(track, v.maxBitrate, low, v.degradation)) { localFallbackBitrate = v.maxBitrate to low; localFallbackTrack = id }
+    }
+
+    /** False once the camera is on a new track or sender (republish, reconnect), which starts at full bitrate. */
+    private fun stillLowered(track: com.applooma.rtc.transport.room.track.LocalVideoTrack): Boolean {
+        val low = localFallbackBitrate?.second ?: return false
+        return try {
+            val top = TrackAccess.sender(track, room)?.parameters?.encodings?.maxOfOrNull { it.maxBitrateBps ?: Int.MAX_VALUE } ?: return false
+            track.rtcTrack.id() == localFallbackTrack && top <= low.toLong() * 11 / 10
+        } catch (_: Throwable) { false }
+    }
+
+    /** Undoes [lowerPublishBitrate], unless the camera was republished since (a new track starts at full bitrate). */
+    private fun restorePublishBitrate() {
         val track = localVideoTrack as? com.applooma.rtc.transport.room.track.LocalVideoTrack
-        localFallbackBitrate?.let { (full, low) -> if (track != null) applyEncoderParams(track, low, full, resolveVideo(videoConfig).degradation) }
-        localFallbackBitrate = null
+        val same = track != null && stillLowered(track)
+        localFallbackBitrate?.let { (full, low) -> if (track != null && same) applyEncoderParams(track, low, full, resolveVideo(videoConfig).degradation) }
+        localFallbackBitrate = null; localFallbackTrack = null
     }
 
     private fun resetFallbacks() {
         downlinkPolicy.reset(); uplinkPolicy.reset()
-        fallbackHidden.clear(); localFallbackMuted = false; localFallbackBitrate = null
+        fallbackHidden.clear(); localFallbackMuted = false; localFallbackBitrate = null; localFallbackTrack = null
+        resetVoiceProtection()
     }
 
     /* ------------------------------------------------------------------ */

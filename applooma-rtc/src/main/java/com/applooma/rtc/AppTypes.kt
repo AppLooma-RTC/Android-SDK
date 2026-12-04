@@ -242,6 +242,15 @@ data class AppAudioOptions @JvmOverloads constructor(
      * choice keeps call mode. Since 0.9.3.
      */
     val mediaModeWhileListening: Boolean = false,
+    /**
+     * Lets the SDK lower the microphone's bitrate while your uplink loses
+     * packets or is full, and raise it again when the link is clean
+     * (HD_VOICE: 128, 64, 32, 20 kbps). It also caps HD_VOICE at 64 kbps
+     * with three or four open microphones in the room and 48 kbps with five
+     * or more, because every listener receives all of them. On by default;
+     * false keeps the profile's bitrate at all times. Since 0.9.3.
+     */
+    val adaptiveBitrate: Boolean = true,
 ) {
     /** The mode in force once [noiseSuppression] and [noiseSuppressionMode] are combined. */
     val effectiveNoiseSuppression: AppNoiseSuppression
@@ -410,6 +419,17 @@ data class AppEngineOptions @JvmOverloads constructor(
      */
     val connectTimeoutMs: Long = 5_000,
     /**
+     * Voice before video. When voices keep breaking up for about 6 s because
+     * of this phone's own network, the SDK stops receiving remote video until
+     * the network recovers; when your own voice is being lost on the way up,
+     * it lowers the camera's bitrate. Both are reported by
+     * [AppEventHandler.onFallbackStateChanged], so the app can show "weak
+     * network, audio only". Calling [AppEngine.setRemoteSubscribeFallback] or
+     * [AppEngine.setLocalPublishFallback] (with any value, NONE included)
+     * replaces this for that direction. Default true. Since 0.9.3.
+     */
+    val voiceFirst: Boolean = true,
+    /**
      * Experimental, for local testing only; do not ship with this on. Allows
      * hardware H.264 on Codec2 encoders (MediaTek, newer Qualcomm) that are
      * otherwise kept on VP8, using the SDK's tuned encoder settings and
@@ -534,6 +554,11 @@ data class AppStats(
     val downloadLoss: Float,
     val uploadBitrate: Int,
     val downloadBitrate: Int,
+    /**
+     * The media server's rating, lowered when this phone measures worse: loss,
+     * round-trip time or voices breaking up. Before 0.9.3 it was the server's
+     * rating alone, which often stayed GOOD through heavy loss.
+     */
     val quality: AppNetworkQuality,
 )
 

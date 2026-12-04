@@ -62,6 +62,26 @@ internal object TrackAccess {
     }
 }
 
+/** The microphone track's RTP sender, found the same way as the camera's in [TrackAccess]. */
+internal object MicSender {
+    private val track = com.applooma.rtc.transport.room.track.LocalAudioTrack::class.java
+    private val senderMethod by lazy {
+        try { track.declaredMethods.firstOrNull { it.returnType == RtpSender::class.java && it.parameterTypes.isEmpty() }?.apply { isAccessible = true } } catch (_: Throwable) { null }
+    }
+    private val transceiverField by lazy {
+        try { track.declaredFields.firstOrNull { it.type == RtpTransceiver::class.java }?.apply { isAccessible = true } } catch (_: Throwable) { null }
+    }
+
+    fun of(mic: com.applooma.rtc.transport.room.track.LocalAudioTrack, room: com.applooma.rtc.transport.room.Room): RtpSender? {
+        try { (senderMethod?.invoke(mic) as? RtpSender)?.let { return it } } catch (_: Throwable) {}
+        try { (transceiverField?.get(mic) as? RtpTransceiver)?.sender?.let { return it } } catch (_: Throwable) {}
+        return try {
+            val id = mic.rtcTrack.id()
+            TrackAccess.publisherConnection(room)?.senders?.firstOrNull { s -> try { s.track()?.id() == id } catch (_: Throwable) { false } }
+        } catch (_: Throwable) { null }
+    }
+}
+
 /** Bridges an [AppVideoProcessor] onto a capture source. One per source. */
 internal class ProcessorAdapter(
     private val processor: AppVideoProcessor?,
