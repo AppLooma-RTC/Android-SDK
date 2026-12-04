@@ -430,6 +430,17 @@ data class AppEngineOptions @JvmOverloads constructor(
      */
     val voiceFirst: Boolean = true,
     /**
+     * How long the SDK tries to bring you back after the connection is lost,
+     * in milliseconds, before [AppEventHandler.onDisconnected]. While the
+     * phone has no network it waits for one and joins again with the same
+     * token (give it a new one with [AppEngine.renewToken] when it expires),
+     * microphone and camera as they were. The app sees onReconnecting, then
+     * onReconnected. Default 120000, at most 600000. Less than about 40000
+     * leaves only the transport's own reconnects, which without a network
+     * give up after about 40 s. Since 1.0.0.
+     */
+    val reconnectTimeoutMs: Long = 120_000,
+    /**
      * Experimental, for local testing only; do not ship with this on. Allows
      * hardware H.264 on Codec2 encoders (MediaTek, newer Qualcomm) that are
      * otherwise kept on VP8, using the SDK's tuned encoder settings and
@@ -742,8 +753,10 @@ abstract class AppEventHandler {
     open fun onUserLeft(user: AppRemoteUser, reason: AppLeaveReason) {}
     open fun onTrackSubscribed(user: AppRemoteUser) {}
     /**
-     * Your own connection ended for good, after the reconnect attempts gave up
-     * (about 12 s each). `reason` is a transport name such as CLIENT_INITIATED
+     * Your own connection ended for good, after the SDK stopped trying
+     * to come back ([AppEngineOptions.reconnectTimeoutMs]): NETWORK_LOST, or
+     * TOKEN_EXPIRED / JOIN_FAILURE when the server refused the rejoin.
+     * Otherwise `reason` is a transport name such as CLIENT_INITIATED
      * (you called leaveChannel), DUPLICATE_IDENTITY, PARTICIPANT_REMOVED,
      * ROOM_DELETED or SIGNAL_CLOSE. Nobody is reported as left here.
      */

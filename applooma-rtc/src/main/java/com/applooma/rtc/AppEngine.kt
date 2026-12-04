@@ -1,6 +1,7 @@
 package com.applooma.rtc
 
 import android.content.Context
+import android.os.SystemClock
 import android.media.AudioAttributes
 import android.media.AudioManager
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -36,6 +37,7 @@ import com.applooma.rtc.transport.room.track.VideoTrack
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -376,6 +378,7 @@ class AppEngine private constructor(
                 .writeTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
                 .callTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
                 .pingInterval(10, java.util.concurrent.TimeUnit.SECONDS)
+                .addInterceptor(NoInstantFailure)
                 .build()
         }
 
@@ -783,6 +786,7 @@ class AppEngine private constructor(
         resetCodecRecovery()
         joinToken = token
         joinWsUrl = wsUrl
+        joinSmartRouting = options.smartRouting
         publisherRelayTried = false
         val epoch = joinEpoch.get()
         Diagnostics.beginSession(appContext, token)
@@ -900,6 +904,7 @@ class AppEngine private constructor(
     @Volatile private var proxyRetrying = false
 
     @Volatile private var joinWsUrl: String? = null
+    @Volatile private var joinSmartRouting = false
     /** The once-per-join relay retry after a failed publisher connection has been used. */
     @Volatile private var publisherRelayTried = false
 
@@ -947,7 +952,7 @@ class AppEngine private constructor(
      */
     private fun maybeRelayAfterPublisherFailure(error: Throwable): Boolean {
         if (!isPublisherUnreachable(error)) return false
-        if (publisherRelayTried || !isJoined || options.cloudProxy != AppCloudProxy.AUTO || proxyState != AppProxyState.DIRECT) return false
+        if (selfRejoining || publisherRelayTried || !isJoined || options.cloudProxy != AppCloudProxy.AUTO || proxyState != AppProxyState.DIRECT) return false
         val url = joinWsUrl ?: return false
         val token = joinToken ?: return false
         publisherRelayTried = true
@@ -990,55 +995,160 @@ class AppEngine private constructor(
 
     private val selfDuplicate = SelfDuplicate()
     @Volatile private var selfRejoining = false
+    private var rejoinJob: Job? = null
+    /** When the connection was lost, for [AppEngineOptions.reconnectTimeoutMs]. */
+    @Volatile private var lostAt = 0L
+    /** What this user was sending when the connection was lost; null while connected. */
+    private var sending: Sending? = null
+    private class Sending(var mic: Boolean, var camera: Boolean)
+
+    /** Remember what to bring back: the transport forgets its tracks when it gives up. */
+    private fun rememberSending() {
+        if (sending != null) return
+        val lp = room.localParticipant
+        sending = Sending(
+            mic = try { lp.getTrackPublication(Track.Source.MICROPHONE) != null } catch (_: Throwable) { false },
+            camera = try { lp.isCameraEnabled() } catch (_: Throwable) { false },
+        )
+    }
+
+    private fun hasNetwork(): Boolean = try {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        cm.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    } catch (_: Throwable) { true }
 
     /**
-     * The server closed this session as DUPLICATE_IDENTITY right after our own
-     * reconnect (see SelfDuplicate): join again with the same token instead
-     * of telling the app the user was signed in elsewhere. The app sees
+     * Join again with the same token instead of telling the app it is out of
+     * the channel. Two cases: the server closed this session as
+     * DUPLICATE_IDENTITY right after our own reconnect (see SelfDuplicate),
+     * or the transport gave up reconnecting (see RejoinPolicy). The app sees
      * RECONNECTING, then CONNECTED with onReconnected, like any reconnect.
      */
-    private fun rejoinAfterSelfDuplicate() {
-        val url = joinWsUrl
-        val token = joinToken
-        val lp = room.localParticipant
-        val hadMic = micWanted
-        val hadCam = try { lp.isCameraEnabled() } catch (_: Throwable) { false }
-        debug("disconnected reason=DUPLICATE_IDENTITY right after our own reconnect; rejoining silently (mic=$hadMic camera=$hadCam)")
-        if (url == null || token == null) return
+    private fun rejoin(why: String) {
+        val epoch = joinEpoch.get()
+        if (connectionState != AppConnectionState.RECONNECTING) lostAt = SystemClock.elapsedRealtime()
+        rememberSending()
         selfRejoining = true
         rosterFrozen = true
-        setConnectionState(AppConnectionState.RECONNECTING, AppConnectionReason.NETWORK_LOST)
-        eventHandler?.onReconnecting()
-        scope.launch {
-            try {
+        debug("disconnected ($why); joining again by itself (mic=${sending?.mic == true && micWanted} camera=${sending?.camera})")
+        if (connectionState != AppConnectionState.RECONNECTING) {
+            setConnectionState(AppConnectionState.RECONNECTING, AppConnectionReason.NETWORK_LOST)
+            eventHandler?.onReconnecting()
+        }
+        rejoinJob = scope.launch {
+            var attempt = 0
+            var refused = false
+            var connected = false
+            while (!connected && !refused) {
+                attempt++
                 try { room.disconnect() } catch (_: Throwable) {}
-                kotlinx.coroutines.delay(300)
-                connectWithProxy(url, token)
-            } catch (t: Throwable) {
+                delay(RejoinPolicy.delayMs(attempt))
+                var waited = false
+                while (!hasNetwork() && timeToComeBack() > 0) {
+                    if (!waited) { waited = true; debug("no network on this phone; waiting for it") }
+                    delay(RejoinPolicy.NETWORK_POLL_MS)
+                }
+                // The first try is always made: a session the server replaced needs one even with the waiting off.
+                if (timeToComeBack() <= 0 && attempt > 1) break
+                val token = joinToken ?: break
+                val url = joinWsUrl ?: break
+                try {
+                    // After a longer absence the channel may be running on another server.
+                    val target = if (joinSmartRouting && SystemClock.elapsedRealtime() - lostAt > 30_000) SmartRoute.resolve(token, url) else url
+                    connectWithProxy(target, token, epoch)
+                    joinWsUrl = target
+                    // Right after a network change the join can get through on a network that is
+                    // already going away; only a working media connection counts as being back.
+                    connected = mediaUp(RejoinPolicy.MEDIA_WAIT_MS)
+                    if (!connected) debug("rejoin attempt $attempt: joined, but no media connection")
+                } catch (t: kotlinx.coroutines.CancellationException) {
+                    // Ours when leaveChannel() cancelled this job; otherwise the transport's own.
+                    if (!isActive) throw t
+                    debug("rejoin attempt $attempt failed: ${t.javaClass.simpleName}: ${t.message}")
+                } catch (t: Throwable) {
+                    refused = RejoinPolicy.isRefused(t)
+                    debug("rejoin attempt $attempt failed: ${t.javaClass.simpleName}: ${t.message}")
+                }
+                if (epoch != joinEpoch.get() || destroyed) {
+                    if (connected) try { room.disconnect() } catch (_: Throwable) {}
+                    return@launch
+                }
+            }
+            if (!connected) {
+                // Let the last attempt's own disconnect event drain while it is still hidden.
+                delay(300)
                 selfRejoining = false
-                debug("silent rejoin failed: ${t.javaClass.simpleName}: ${t.message}")
-                Diagnostics.endSession("rejoin failed")
-                isJoined = false
-                rosterFrozen = false
-                cancelPendingLeaves()
-                users.clear()
-                setConnectionState(AppConnectionState.DISCONNECTED, AppConnectionReason.NETWORK_LOST)
-                eventHandler?.onDisconnected("DUPLICATE_IDENTITY")
+                val expired = refused && (TokenExpiry.expiresAtMs(joinToken) ?: Long.MAX_VALUE) <= System.currentTimeMillis()
+                endedByItself(
+                    when { expired -> "TOKEN_EXPIRED"; refused -> "JOIN_FAILURE"; else -> "NETWORK_LOST" },
+                    when { expired -> AppConnectionReason.TOKEN_EXPIRED; refused -> AppConnectionReason.JOIN_FAILED; else -> AppConnectionReason.NETWORK_LOST },
+                )
                 return@launch
             }
             selfRejoining = false
-            debug("rejoined after DUPLICATE_IDENTITY localUid=$localUid")
+            debug("rejoined after $attempt attempt(s), ${(SystemClock.elapsedRealtime() - lostAt) / 1000} s, localUid=$localUid")
+            selfDuplicate.onReconnectActivity()
             rosterFrozen = false
             resyncAfterReconnect()
+            val back = sending
+            sending = null
+            val lp = room.localParticipant
             try {
-                if (hadMic) lp.setMicrophoneEnabled(true)
-                if (hadCam && cameraAllowed()) { lp.setCameraEnabled(true); applyPublishBitrates() }
+                // Music goes out over the microphone's track, also while the user is muted.
+                if (back?.mic == true && (micWanted || mixer.currentState != AppMusicState.STOPPED)) lp.setMicrophoneEnabled(true)
+                if (back?.camera == true && cameraAllowed()) { lp.setCameraEnabled(true); applyPublishBitrates() }
                 notifyLocalVideoChanged()
             } catch (t: Throwable) { debug("error: republish after rejoin ${t.javaClass.simpleName}: ${t.message}"); eventHandler?.onError(t) }
             setConnectionState(AppConnectionState.CONNECTED, AppConnectionReason.NETWORK_RESTORED)
             eventHandler?.onReconnected()
             eventHandler?.onUsersResynced(users.values.toList())
         }
+    }
+
+    private suspend fun mediaUp(withinMs: Long): Boolean = withTimeoutOrNull(withinMs) {
+        while (true) {
+            val report = withTimeoutOrNull(1_000) { rtcStats(publisher = false) }
+            if (report?.statsMap?.values?.any { it.type == "candidate-pair" && it.members["state"] == "succeeded" } == true) break
+            delay(200)
+        }
+        true
+    } ?: false
+
+    /** Takes over from a reconnect of the transport that gets nowhere although the phone has a network. */
+    private fun watchReconnect() {
+        reconnectWatch?.cancel()
+        val epoch = joinEpoch.get()
+        reconnectWatch = scope.launch {
+            var withNetwork = 0L
+            var wasWithout = false
+            while (isActive && epoch == joinEpoch.get() && !selfRejoining && connectionState == AppConnectionState.RECONNECTING) {
+                if (withNetwork >= RejoinPolicy.stuckAfterMs(wasWithout) && timeToComeBack() > 0) { rejoin("the reconnect is stuck"); break }
+                delay(1_000)
+                if (hasNetwork()) withNetwork += 1_000 else { withNetwork = 0L; wasWithout = true }
+            }
+        }
+    }
+    private var reconnectWatch: Job? = null
+
+    private fun timeToComeBack(): Long = RejoinPolicy.timeLeftMs(lostAt, SystemClock.elapsedRealtime(), options.reconnectTimeoutMs)
+
+    /** Our connection is over and the app did not ask for it. */
+    private fun endedByItself(reason: String?, why: AppConnectionReason) {
+        Diagnostics.endSession("disconnected")
+        keepAlive.stop()
+        isJoined = false
+        tokenTimer?.cancel(); tokenTimer = null
+        resetFallbacks()
+        mixer.stop()
+        statsJob?.cancel()
+        // The others are most likely still in the channel, so nobody is
+        // reported as left. The roster is cleared so remoteUsers is not stale.
+        rosterFrozen = false
+        sending = null
+        cancelPendingLeaves()
+        users.clear()
+        setConnectionState(AppConnectionState.DISCONNECTED, why)
+        eventHandler?.onDisconnected(reason)
     }
 
     private suspend fun connectWithProxy(wsUrl: String, token: String, epoch: Long = joinEpoch.get()) {
@@ -1079,6 +1189,9 @@ class AppEngine private constructor(
 
     fun leaveChannel() {
         joinEpoch.incrementAndGet()
+        rejoinJob?.cancel(); rejoinJob = null
+        reconnectWatch?.cancel(); reconnectWatch = null
+        selfRejoining = false; rosterFrozen = false; sending = null
         if (previewTrack != null) onMain { endPreview() }
         if (isJoined) debug("leaveChannel")
         Diagnostics.endSession("leave")
@@ -1150,6 +1263,8 @@ class AppEngine private constructor(
         if (!isJoined) preJoinCamera = on
         endPreview()
         if (on && localVideoTrack == null && !cameraAllowed()) return@launchSafely
+        sending?.camera = on
+        if (selfRejoining) return@launchSafely
         localFallbackMuted = false; room.localParticipant.setCameraEnabled(on); notifyLocalVideoChanged()
     }
     /**
@@ -1162,6 +1277,9 @@ class AppEngine private constructor(
     fun enableMicrophone(on: Boolean) = launchSafely {
         micWanted = on
         if (!isJoined) preJoinMic = on
+        // Between two connections: applied when we are back.
+        if (on) sending?.mic = true
+        if (selfRejoining) { mixer.micMuted = !on && mixer.currentState != AppMusicState.STOPPED; return@launchSafely }
         if (on) {
             mixer.micMuted = false
             // Call mode before the recorder opens, so echo cancellation is engaged.
@@ -2396,7 +2514,7 @@ class AppEngine private constructor(
                     val heard = ConcealmentMeter.typical(voices)
                     val serverQuality = qualityOf(room.localParticipant.connectionQuality)
                     // The fallbacks judge each direction by itself and keep using the server's label.
-                    val stats = measured.copy(quality = HonestQuality.of(serverQuality, maxOf(measured.uploadLoss, measured.downloadLoss), rtt, heard))
+                    val stats = measured.copy(quality = HonestQuality.of(serverQuality, maxOf(measured.uploadLoss, measured.downloadLoss), rtt, heard, connectionState == AppConnectionState.RECONNECTING))
                     prevOutSent = outSent; prevOutLost = outLost; prevInRecv = inRecv; prevInLost = inLost; prevBytesOut = bytesOut; prevBytesIn = bytesIn; prevAt = now
                     eventHandler?.onStats(stats)
                     if (now - lastDiagStatsAt >= 10_000) {
@@ -2734,14 +2852,18 @@ class AppEngine private constructor(
                         if (event.participant === room.localParticipant) notifyLocalVideoChanged()
                         else (event.participant as? RemoteParticipant)?.let { p -> eventHandler?.onUserMediaChanged(userFor(p), p.isCameraEnabled(), p.isMicrophoneEnabled()) }
                     is RoomEvent.LocalTrackSubscribed -> if (event.publication.track is VideoTrack) notifyLocalVideoChanged()
-                    is RoomEvent.Reconnecting -> {
+                    is RoomEvent.Reconnecting -> if (selfRejoining) debug("transport reconnecting during our own rejoin") else {
                         debug("reconnecting"); rosterFrozen = true; Diagnostics.reconnecting(); selfDuplicate.onReconnectActivity()
+                        if (connectionState != AppConnectionState.RECONNECTING) lostAt = SystemClock.elapsedRealtime()
+                        rememberSending()
                         setConnectionState(AppConnectionState.RECONNECTING, AppConnectionReason.NETWORK_LOST)
                         eventHandler?.onReconnecting()
+                        watchReconnect()
                     }
-                    is RoomEvent.Reconnected -> {
+                    is RoomEvent.Reconnected -> if (selfRejoining) debug("transport reconnected during our own rejoin") else {
                         debug("reconnected")
                         selfDuplicate.onReconnectActivity()
+                        sending = null
                         rosterFrozen = false
                         resyncAfterReconnect()
                         setConnectionState(AppConnectionState.CONNECTED, AppConnectionReason.NETWORK_RESTORED)
@@ -2755,28 +2877,18 @@ class AppEngine private constructor(
                     } else if (selfRejoining) {
                         debug("disconnect during the silent rejoin ignored")
                     } else if (event.reason?.name == "DUPLICATE_IDENTITY" && isJoined && selfDuplicate.shouldRejoin()) {
-                        rejoinAfterSelfDuplicate()
+                        rejoin("DUPLICATE_IDENTITY right after our own reconnect")
                     } else {
+                        val reconnecting = connectionState == AppConnectionState.RECONNECTING
+                        val mapped = ConnectionReasons.fromEngineName(event.reason?.name)
                         debug("disconnected reason=${event.reason?.name} error=${event.error}")
-                        Diagnostics.endSession("disconnected")
-                        keepAlive.stop()
-                        isJoined = false
-                        tokenTimer?.cancel(); tokenTimer = null
-                        resetFallbacks()
-                        mixer.stop()
-                        statsJob?.cancel()
-                        // Our own connection ended; the others are most likely
-                        // still in the channel, so nobody is reported as left.
-                        // The roster is cleared so remoteUsers is not stale.
-                        rosterFrozen = false
-                        cancelPendingLeaves()
-                        users.clear()
-                        // A reconnect that gave up ends with no transport reason: it was the network.
-                        val why = ConnectionReasons.fromEngineName(event.reason?.name).let {
-                            if (it == AppConnectionReason.UNKNOWN && connectionState == AppConnectionState.RECONNECTING) AppConnectionReason.NETWORK_LOST else it
+                        if (isJoined && RejoinPolicy.gaveUp(reconnecting, mapped) && timeToComeBack() > 0) {
+                            rejoin("the reconnect gave up")
+                        } else {
+                            // A reconnect that gave up ends with no transport reason: it was the network.
+                            val gaveUp = RejoinPolicy.gaveUp(reconnecting, mapped)
+                            endedByItself(if (gaveUp) "NETWORK_LOST" else event.reason?.name, if (gaveUp) AppConnectionReason.NETWORK_LOST else mapped)
                         }
-                        setConnectionState(AppConnectionState.DISCONNECTED, why)
-                        eventHandler?.onDisconnected(event.reason?.name)
                     }
                     is RoomEvent.DataReceived -> if (CodecHealth.isInternalTopic(event.topic)) {
                         // SDK-internal traffic (codec recovery reports) never reaches the app.

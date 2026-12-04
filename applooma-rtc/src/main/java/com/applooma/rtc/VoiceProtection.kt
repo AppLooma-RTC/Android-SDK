@@ -215,8 +215,9 @@ internal class VoiceGuard(private val enterMs: Long = 6_000) {
  * EXCELLENT through most of the heavy loss seen in the field.
  */
 internal object HonestQuality {
-    fun of(server: AppNetworkQuality, loss: Float, rttMs: Int, concealed: Float?): AppNetworkQuality {
-        if (server == AppNetworkQuality.LOST) return server
+    fun of(server: AppNetworkQuality, loss: Float, rttMs: Int, concealed: Float?, reconnecting: Boolean = false): AppNetworkQuality {
+        // Without a connection the server's last label is old news.
+        if (reconnecting || server == AppNetworkQuality.LOST) return AppNetworkQuality.LOST
         val c = concealed ?: 0f
         val measured = when {
             loss >= 0.10f || rttMs >= 800 || c >= 0.10f -> AppNetworkQuality.POOR

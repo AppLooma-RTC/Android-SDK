@@ -142,4 +142,8 @@ class VoiceProtectionTest {
         assertEquals(AppNetworkQuality.POOR, HonestQuality.of(AppNetworkQuality.POOR, 0.04f, 100, 0f))
         assertTrue(HonestQuality.of(AppNetworkQuality.UNKNOWN, 0f, 50, null) == AppNetworkQuality.UNKNOWN)
     }
+
+    @Test fun `quality is LOST while reconnecting`() {
+        assertEquals(AppNetworkQuality.LOST, HonestQuality.of(AppNetworkQuality.EXCELLENT, 0f, 50, null, reconnecting = true))
+    }
 }
