@@ -1,5 +1,11 @@
 # Changelog
 
+## rtc-android 1.0.1 — not released yet
+
+- Fixed: the app could close by itself while a remote picture was stuck. When a camera picture stayed at 0 fps the SDK dropped and re-took its subscription; two of those close together (the watchdog and an app calling `resubscribe()`, or two users stalled in the same second) could abort the process inside the media library, and the user was out of the room. A stuck picture is now brought back by switching the stream off and on, which asks the sender for a new key frame without renegotiating the connection. The subscription is dropped and re-taken only when that did not help twice, never two at once and at most once a minute for the room.
+- The stalled-video watchdog and `resubscribe()` no longer act while the server has paused a video for a weak downlink; the server resumes it by itself. In a crowded room that was most stalls, and each attempt added load to a link that was already short.
+- `resubscribe(uid)` is safe to call repeatedly: at most one recovery per user in 15 s, whoever asks. With `autoRecoverStalledVideo` on (the default) an app does not need to call it.
+
 ## rtc-android 1.0.0 — 2026-12-05
 
 Calls that hold on weak and changing networks, from what developers reported in November.

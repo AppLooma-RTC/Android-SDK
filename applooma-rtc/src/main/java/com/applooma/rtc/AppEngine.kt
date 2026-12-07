@@ -1519,6 +1519,7 @@ class AppEngine private constructor(
     private fun resetCodecRecovery() {
         fallbackGate.reset(); cameraRestarts.reset(); viewerReports.clear(); stallReports.clear(); encoderWatchdog.pause(); watchedRtc = null
         noFrameSince.clear(); lastReportSent.clear(); remoteCodec.clear()
+        stallSince.clear(); stallRecovery.clear()
         reportedOutcomes.clear(); healthySince = -1L
         videoLoadReset()
     }
@@ -2064,33 +2065,67 @@ class AppEngine private constructor(
     // Users whose video the app turned off; the stall watchdog leaves them alone.
     private val videoDisabled = HashSet<String>()
     private val stallSince = HashMap<String, Long>()
-    private val lastRecovery = HashMap<String, Long>()
+    private val stallRecovery = StallRecovery()
 
     /**
-     * Drop and re-take the subscription to one user's camera (and microphone,
-     * when [includeAudio] is true, or when their audio is published but not
-     * being received). The remedy for a remote picture stuck at 0 fps while
-     * the sender is sending: the first frame is usually back within about a
-     * second. Views attached to the user re-bind by themselves. Does nothing
-     * for an unknown uid.
+     * Bring back one user's camera picture stuck at 0 fps while the sender
+     * is sending. The stream is switched off and on again, which asks the
+     * sender for a fresh key frame without renegotiating the connection; the
+     * first frame is usually back within about a second. Only when that did
+     * not help twice is the subscription dropped and taken again. Their
+     * microphone is subscribed when [includeAudio] is true, or when it is
+     * published but not being received.
+     *
+     * The stalled-video watchdog (`autoRecoverStalledVideo`, on by default)
+     * already does this by itself, so an app rarely needs to call it. Calls
+     * are safe to repeat: at most one recovery per user in 15 s and one at a
+     * time for the room, and nothing happens while the server has paused the
+     * video for a weak downlink (it resumes it itself). Does nothing for an
+     * unknown uid. Views attached to the user keep working.
      */
     @JvmOverloads
-    fun resubscribe(uid: String, includeAudio: Boolean = false) = launchSafely {
-        val u = users[uid] ?: return@launchSafely
+    fun resubscribe(uid: String, includeAudio: Boolean = false) { recoverVideo(uid, includeAudio, "app") }
+
+    private fun recoverVideo(uid: String, includeAudio: Boolean, from: String) {
+        val u = users[uid] ?: return
         val video = u.raw.videoTrackPublications.mapNotNull { it.first as? RemoteTrackPublication }
         val audio = u.raw.audioTrackPublications.mapNotNull { it.first as? RemoteTrackPublication }
-            .filter { includeAudio || !it.subscribed }
-        debug("resubscribe uid=$uid video=${video.size} audio=${audio.size}")
-        (video + audio).forEach { it.setSubscribed(false) }
-        delay(250)
-        (video + audio).forEach { it.setSubscribed(true) }
-        stallSince.remove(uid)
+        // A microphone that is not subscribed is only added: nothing is removed, so it needs no limit.
+        audio.filter { !it.subscribed }.forEach { it.setSubscribed(true) }
+        if (video.isEmpty() || uid in videoDisabled || uid in fallbackHidden) return
+        val paused = video.any { it.subscribed && it.track?.streamState == Track.StreamState.PAUSED }
+        val canRefresh = video.all { it.subscribed && !it.isAutoManaged }
+        val action = stallRecovery.next(uid, System.currentTimeMillis(), paused, canRefresh)
+        if (action == StallRecovery.Action.NONE) {
+            debug("video recovery uid=$uid skipped (from=$from serverPaused=$paused)")
+            return
+        }
+        debug("video recovery uid=$uid ${action.name.lowercase()} (from=$from)")
+        scope.launch {
+            try {
+                if (action == StallRecovery.Action.REFRESH) {
+                    video.forEach { it.setEnabled(false) }
+                    delay(300)
+                    if (uid !in videoDisabled) video.forEach { it.setEnabled(true) }
+                } else {
+                    val tracks = if (includeAudio) video + audio else video
+                    tracks.forEach { it.setSubscribed(false) }
+                    delay(1_000)
+                    if (uid !in fallbackHidden) tracks.forEach { it.setSubscribed(true) }
+                }
+            } catch (t: Throwable) {
+                debug("error: video recovery ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                stallRecovery.finished()
+                stallSince.remove(uid)
+            }
+        }
     }
 
     /**
      * Stall watchdog, run on each stats tick. A remote camera shown in a
      * visible view whose sender is publishing, received at 0 fps for more
-     * than 4 s, is resubscribed; at most once per 15 s per user.
+     * than 4 s, is recovered (see [resubscribe]).
      */
     private fun watchStalls(remote: List<AppRemoteStats>) {
         if (!options.autoRecoverStalledVideo) return
@@ -2101,13 +2136,11 @@ class AppEngine private constructor(
             val pub = u.raw.videoTrackPublications.firstOrNull()?.first as? RemoteTrackPublication
             val live = pub != null && !pub.muted && uid in shown && uid !in videoDisabled && uid !in fallbackHidden
             val fps = remote.firstOrNull { it.uid == uid }?.videoFps ?: 0
+            if (fps > 0) stallRecovery.recovered(uid)
             if (!live || fps > 0) { stallSince.remove(uid); continue }
             val since = stallSince.getOrPut(uid) { now }
             if (now - since <= 4_000) continue
-            if (now - (lastRecovery[uid] ?: 0L) < 15_000) continue
-            lastRecovery[uid] = now
-            debug("video stalled uid=$uid 0fps for ${(now - since) / 1000}s; resubscribing")
-            resubscribe(uid)
+            recoverVideo(uid, false, "watchdog ${(now - since) / 1000}s")
         }
     }
 
