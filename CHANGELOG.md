@@ -1,6 +1,8 @@
 # Changelog
 
-## rtc-android 1.0.2 — not released yet
+## rtc-android 1.0.2 — 2026-12-08
+
+- Fixed: a user could be taken out of the room in the middle of a session when the network changed or was weak. If the upload connection failed at that moment, the SDK took it for a network that blocks our media ports, left the room and joined again through the cloud proxy (TLS 443); the others saw the user leave, and on a weak link the proxy join could fail several times. That check now runs only right after a join (45 s, with a network, not while reconnecting). Later in the session the normal reconnect handles it and the session is kept.
 
 - A join that fails because the phone lost its network for a moment (moving between Wi-Fi and mobile data while joining) is tried directly once more when the network is back. Before, any network error during the join put the whole session on the cloud proxy (TLS 443, over TCP), which is meant for networks that block UDP and is worse on a weak link. The proxy is now used only when the direct join had a network and still did not connect within 8 s.
 

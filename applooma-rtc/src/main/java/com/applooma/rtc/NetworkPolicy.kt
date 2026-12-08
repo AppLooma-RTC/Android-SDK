@@ -77,6 +77,19 @@ internal object ProxyPolicy {
      * seconds, is tried directly once more first.
      */
     fun relayMayHelp(elapsedMs: Long, hadNetwork: Boolean): Boolean = hadNetwork && elapsedMs >= MEDIA_PATH_TRIED_AFTER_MS
+
+    /** The publish connection is set up right after the join; later failures are not about the join. */
+    const val PUBLISHER_CHECK_WINDOW_MS = 45_000L
+
+    /**
+     * Whether a failed publish connection says the network blocks our media
+     * ports. Only right after a join, on a phone that has a network and is not
+     * reconnecting. Later in the session it is a network change or a weak
+     * link: leaving the channel to come back on the relay would drop the user
+     * for everyone, so the normal reconnect handles it.
+     */
+    fun publisherFailureIsAboutJoin(sinceJoinMs: Long, hadNetwork: Boolean, reconnecting: Boolean): Boolean =
+        hadNetwork && !reconnecting && sinceJoinMs in 0..PUBLISHER_CHECK_WINDOW_MS
 }
 
 /** Reads the expiry out of a join token without verifying it. */

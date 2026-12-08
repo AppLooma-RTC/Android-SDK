@@ -955,6 +955,11 @@ class AppEngine private constructor(
         if (selfRejoining || publisherRelayTried || !isJoined || options.cloudProxy != AppCloudProxy.AUTO || proxyState != AppProxyState.DIRECT) return false
         val url = joinWsUrl ?: return false
         val token = joinToken ?: return false
+        val sinceJoin = System.currentTimeMillis() - joinStartedAt
+        if (!ProxyPolicy.publisherFailureIsAboutJoin(sinceJoin, hasNetwork(), connectionState == AppConnectionState.RECONNECTING)) {
+            debug("publisher connection failed ${sinceJoin / 1000} s into the session (network=${hasNetwork()} state=$connectionState); left to the reconnect, not the relay")
+            return false
+        }
         publisherRelayTried = true
         scope.launch {
             val lp = room.localParticipant
