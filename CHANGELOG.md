@@ -1,5 +1,9 @@
 # Changelog
 
+## rtc-android 1.0.2 — not released yet
+
+- A join that fails because the phone lost its network for a moment (moving between Wi-Fi and mobile data while joining) is tried directly once more when the network is back. Before, any network error during the join put the whole session on the cloud proxy (TLS 443, over TCP), which is meant for networks that block UDP and is worse on a weak link. The proxy is now used only when the direct join had a network and still did not connect within 8 s.
+
 ## rtc-android 1.0.1 — 2026-12-08
 
 - Fixed: the app could close by itself while a remote picture was stuck. When a camera picture stayed at 0 fps the SDK dropped and re-took its subscription; two of those close together (the watchdog and an app calling `resubscribe()`, or two users stalled in the same second) could abort the process inside the media library, and the user was out of the room. A stuck picture is now brought back by switching the stream off and on, which asks the sender for a new key frame without renegotiating the connection. The subscription is dropped and re-taken only when that did not help twice, never two at once and at most once a minute for the room.

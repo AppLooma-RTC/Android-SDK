@@ -1159,10 +1159,33 @@ class AppEngine private constructor(
             setProxyState(AppProxyState.CONNECTED, false)
             return
         }
+        var startedAt = SystemClock.elapsedRealtime()
         try {
             room.connect(wsUrl, token, ConnectOptions(autoSubscribe = true))
-        } catch (t: Throwable) {
+        } catch (first: Throwable) {
+            var t = first
             if (t is kotlinx.coroutines.CancellationException || epoch != joinEpoch.get() || destroyed || !ProxyPolicy.shouldRetry(mode, t)) throw t
+            if (!ProxyPolicy.relayMayHelp(SystemClock.elapsedRealtime() - startedAt, hasNetwork())) {
+                // The phone lost its network during the join (or the join failed at
+                // once): that says nothing about UDP being blocked. Try directly again
+                // when there is a network, instead of putting the session on the relay.
+                debug("direct join failed (${t.javaClass.simpleName}: ${t.message}) after ${SystemClock.elapsedRealtime() - startedAt}ms network=${hasNetwork()}; trying directly once more")
+                proxyRetrying = true
+                try {
+                    try { room.disconnect() } catch (_: Throwable) {}
+                    kotlinx.coroutines.delay(300)
+                } finally { proxyRetrying = false }
+                withTimeoutOrNull(ProxyPolicy.WAIT_FOR_NETWORK_MS) { while (!hasNetwork()) kotlinx.coroutines.delay(250) }
+                if (epoch != joinEpoch.get() || destroyed) throw t
+                startedAt = SystemClock.elapsedRealtime()
+                try {
+                    room.connect(wsUrl, token, ConnectOptions(autoSubscribe = true))
+                    return
+                } catch (second: Throwable) {
+                    if (second is kotlinx.coroutines.CancellationException || epoch != joinEpoch.get() || destroyed || !ProxyPolicy.shouldRetry(mode, second)) throw second
+                    t = second
+                }
+            }
             debug("direct join failed (${t.javaClass.simpleName}: ${t.message}); retrying once through the cloud proxy on TLS 443")
             android.util.Log.w(TAG, "Direct connection failed; retrying through the AppLooma cloud proxy (TLS 443)")
             proxyRetrying = true

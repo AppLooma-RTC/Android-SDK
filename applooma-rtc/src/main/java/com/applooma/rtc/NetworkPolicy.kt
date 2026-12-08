@@ -63,6 +63,20 @@ internal object ProxyPolicy {
     }
 
     fun isRetryable(text: String): Boolean = !NOT_NETWORK.containsMatchIn(text) && NETWORK.containsMatchIn(text)
+
+    /** A direct join that fails this fast never got as far as trying the media path. */
+    const val MEDIA_PATH_TRIED_AFTER_MS = 8_000L
+    /** How long to wait for the phone to have a network again before the second direct try. */
+    const val WAIT_FOR_NETWORK_MS = 8_000L
+
+    /**
+     * Whether a failed direct join says anything about the media path. The
+     * relay is for networks that block it (UDP closed); it carries the whole
+     * session over TCP, which is worse on a weak link. A join that failed
+     * because the phone had no network at that moment, or failed within a few
+     * seconds, is tried directly once more first.
+     */
+    fun relayMayHelp(elapsedMs: Long, hadNetwork: Boolean): Boolean = hadNetwork && elapsedMs >= MEDIA_PATH_TRIED_AFTER_MS
 }
 
 /** Reads the expiry out of a join token without verifying it. */
