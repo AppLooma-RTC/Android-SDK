@@ -109,4 +109,13 @@ class DiagnosticsTest {
         assertTrue(DeviceVideoConfig.parse("""{"diag":{"enabled":true}}""")!!.diagEnabled)
         assertFalse(DeviceVideoConfig.parse("""{"video":{}}""")!!.diagEnabled)
     }
+
+    @Test fun `a process that died in a room is reported, a user closing the app is not`() {
+        assertEquals("died_crash_native", DiedPolicy.reason(5))
+        assertEquals("died_crash", DiedPolicy.reason(4))
+        assertEquals("died_anr", DiedPolicy.reason(6))
+        assertEquals("died_low_memory", DiedPolicy.reason(3))
+        assertEquals("died", DiedPolicy.reason(DiedPolicy.UNKNOWN))
+        for (userOrSelf in listOf(1, 8, 10, 11)) assertEquals(null, DiedPolicy.reason(userOrSelf))
+    }
 }

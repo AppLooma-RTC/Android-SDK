@@ -151,12 +151,37 @@ internal object DiagPolicy {
     fun cleanReason(s: String): String = s.replace(Regex("[^A-Za-z0-9 ._\\-+/(),:#]"), " ").trim().take(64).ifEmpty { "app" }
 }
 
+/**
+ * What to report when the previous session never ended: the process died
+ * with the user in a room. Android 11+ says why; a user closing the app is
+ * not a problem and is not reported. Pure.
+ */
+internal object DiedPolicy {
+    const val UNKNOWN = -1
+    /** The `reason` to upload, or null for "do not report". Codes are ApplicationExitInfo.REASON_*. */
+    fun reason(exitReason: Int): String? = when (exitReason) {
+        1, 8, 10, 11 -> null                 // exit by itself, permission change, user requested, user stopped
+        2 -> "died_signaled"
+        3 -> "died_low_memory"
+        4 -> "died_crash"
+        5 -> "died_crash_native"
+        6 -> "died_anr"
+        9 -> "died_resource_usage"
+        UNKNOWN -> "died"
+        else -> "died_other"
+    }
+}
+
 /** Process-wide collector and uploader. Everything is best effort; errors are swallowed. */
 internal object Diagnostics {
     private const val MAX_UPLOAD_BYTES = 240 * 1024
     private const val MID_CALL_DELAY_S = 60L
     private const val TIMEOUT_MS = 10_000
     private const val PENDING_FILE = "applooma-diag-pending.gz"
+    /** The last lines of the session in progress; still there at the next join when the process died. */
+    private const val OPEN_FILE = "applooma-diag-open.json"
+    private const val CHECKPOINT_S = 20L
+    private const val CHECKPOINT_BYTES = 48 * 1024
 
     val ring = DiagRing(1500)
     @Volatile var enabled = true
@@ -169,6 +194,7 @@ internal object Diagnostics {
     @Volatile private var appReason: String? = null
     @Volatile private var uploadedInSession = false
     private var midCall: ScheduledFuture<*>? = null
+    private var checkpoint: ScheduledFuture<*>? = null
 
     private val io = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "applooma-diag").apply { isDaemon = true } }
 
@@ -198,7 +224,11 @@ internal object Diagnostics {
         reconnects = 0
         if (!enabled) return
         val ctx = appContext ?: return
-        try { io.execute { sendPending(ctx, joinToken) } } catch (_: Throwable) {}
+        try { io.execute { sendPending(ctx, joinToken); reportDied(ctx, joinToken) } } catch (_: Throwable) {}
+        try {
+            checkpoint?.cancel(false)
+            checkpoint = io.scheduleWithFixedDelay({ writeCheckpoint(ctx) }, 2, CHECKPOINT_S, TimeUnit.SECONDS)
+        } catch (_: Throwable) {}
         try {
             midCall?.cancel(false)
             midCall = io.schedule({ maybeUpload(final = false) }, MID_CALL_DELAY_S, TimeUnit.SECONDS)
@@ -212,7 +242,49 @@ internal object Diagnostics {
         active = false
         try { midCall?.cancel(false) } catch (_: Throwable) {}
         midCall = null
+        try { checkpoint?.cancel(false) } catch (_: Throwable) {}
+        checkpoint = null
+        val ctx = appContext
+        if (ctx != null) try { io.execute { try { File(ctx.filesDir, OPEN_FILE).delete() } catch (_: Throwable) {} } } catch (_: Throwable) {}
         maybeUpload(final = true)
+    }
+
+    /** While in a room: keep the newest lines on disk, so a process that dies leaves a trace. */
+    private fun writeCheckpoint(context: Context) {
+        if (!active || !enabled) return
+        try {
+            val lines = ring.snapshot(DiagScrubber::scrub, CHECKPOINT_BYTES)
+            if (lines.isEmpty()) return
+            val tmp = File(context.filesDir, "$OPEN_FILE.tmp")
+            tmp.writeText(JSONArray(lines).toString(), Charsets.UTF_8)
+            tmp.renameTo(File(context.filesDir, OPEN_FILE))
+        } catch (_: Throwable) {}
+    }
+
+    /** At a join: the previous session never ended, so the process died in a room. Say why, with its last lines. */
+    private fun reportDied(context: Context, token: String) {
+        try {
+            val f = File(context.filesDir, OPEN_FILE)
+            if (!f.exists()) return
+            val text = f.readText(Charsets.UTF_8)
+            f.delete()
+            var code = DiedPolicy.UNKNOWN
+            var detail: String? = null
+            if (Build.VERSION.SDK_INT >= 30) try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                am.getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull()?.let {
+                    code = it.reason
+                    detail = "status=${it.status} importance=${it.importance} ${it.description ?: ""}".take(240)
+                }
+            } catch (_: Throwable) {}
+            val reason = DiedPolicy.reason(code) ?: return
+            val arr = JSONArray(text)
+            val lines = ArrayList<String>(arr.length() + 1)
+            for (i in 0 until arr.length()) lines += arr.getString(i)
+            lines += "diag: previous session ended without leave ($reason) ${DiagScrubber.scrub(detail ?: "")}".trim()
+            val gz = body(DiagPolicy.TRIGGER_PROBLEM, reason, lines)
+            try { post(token, gz) } catch (_: Throwable) {}
+        } catch (_: Throwable) {}
     }
 
     /** [AppEngine.uploadDiagnostics]: now when in a call, otherwise with the next session. */
