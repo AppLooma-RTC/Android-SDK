@@ -3,8 +3,8 @@ package com.applooma.rtc;
 import android.content.Context;
 
 /**
- * Compile-only check: the Java code in the 1.0.1 stability guide
- * (drafts/java-android-1.0.1-guide.html). If this stops compiling, the guide
+ * Compile-only check: the Java code in the 1.0.2 stability guide
+ * (drafts/java-android-1.0.2-guide.html). If this stops compiling, the guide
  * is out of date. Nothing here runs.
  */
 @SuppressWarnings("unused")
@@ -37,7 +37,7 @@ final class JavaStabilityGuideSnippets {
     }
 
     void pictureLooksStuck(String uid) {
-        engine.resubscribe(uid, false);   // safe in 1.0.1; the SDK already does this by itself
+        engine.resubscribe(uid, false);   // safe in 1.0.2; the SDK already does this by itself
     }
 
     void reportProblem() {
