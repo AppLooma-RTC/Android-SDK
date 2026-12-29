@@ -153,18 +153,14 @@ internal class AppLoomaVideoEncoderFactory(private val eglContext: EglBase.Conte
     /**
      * Runs one simulcast layer's encoder on its own thread, as the engine's
      * default factory does. The MediaCodec encoder checks that init, encode and
-     * release all arrive on one thread; the thread is released when idle
-     * (the encoder detaches its thread check on release, so a later re-init on
-     * a fresh thread is fine).
+     * release all arrive on one thread, and throws when they do not, which ends
+     * the process. See [EncoderThread] for how long the thread lives.
      */
-    private class LayerEncoder(private val encoder: VideoEncoder, private val codecName: String) : VideoEncoder {
-        private val executor = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, LinkedBlockingQueue()).apply {
-            allowCoreThreadTimeOut(true)
-            setThreadFactory { r -> Thread(r, "applooma-encoder").apply { isDaemon = true } }
-        }
+    internal class LayerEncoder(private val encoder: VideoEncoder, private val codecName: String) : VideoEncoder {
+        private val thread = EncoderThread()
         @Volatile private var settings: VideoEncoder.Settings? = null
 
-        private fun <T> on(block: () -> T): T = executor.submit(Callable(block)).get()
+        private fun <T> on(block: () -> T): T = thread.run(block)
 
         override fun initEncode(s: VideoEncoder.Settings, callback: VideoEncoder.Callback): VideoCodecStatus = on {
             settings = s
@@ -173,7 +169,7 @@ internal class AppLoomaVideoEncoderFactory(private val eglContext: EglBase.Conte
             status
         }
 
-        override fun release(): VideoCodecStatus = on { encoder.release() }
+        override fun release(): VideoCodecStatus = thread.runLast { encoder.release() }
 
         override fun encode(frame: VideoFrame, info: VideoEncoder.EncodeInfo): VideoCodecStatus = on {
             val status = try { encodeInner(frame, info) } catch (t: Throwable) { reportFailure(codecName, "encode threw $t"); throw t }
@@ -202,6 +198,37 @@ internal class AppLoomaVideoEncoderFactory(private val eglContext: EglBase.Conte
         // A native-backed encoder (the fallback wrapper) bypasses this Java object entirely.
         override fun createNative(webrtcEnvRef: Long): Long = encoder.createNative(webrtcEnvRef)
         override fun isHardwareEncoder(): Boolean = encoder.isHardwareEncoder
+    }
+
+    /**
+     * One thread that is the same thread from the first call until the encoder
+     * is released.
+     *
+     * It used to end after 30 s without work, whatever the encoder's state. A
+     * camera that is turned off sends no frames but keeps its encoder, so after
+     * 30 s the next call (release on leaving, or the first frame when the camera
+     * came back) ran on a new thread and the encoder aborted the process.
+     *
+     * After the release it may end when idle. It is not shut down: the engine
+     * starts the same encoder again after a release (new size, new bitrate).
+     */
+    internal class EncoderThread(idleMs: Long = 30_000) {
+        private val executor = ThreadPoolExecutor(1, 1, idleMs, TimeUnit.MILLISECONDS, LinkedBlockingQueue()).apply {
+            setThreadFactory { r -> Thread(r, "applooma-encoder").apply { isDaemon = true } }
+        }
+
+        fun <T> run(block: () -> T): T {
+            // Before the call is queued: from here on the thread must not end.
+            executor.allowCoreThreadTimeOut(false)
+            return executor.submit(Callable(block)).get()
+        }
+
+        /** The call after which the encoder no longer cares which thread it is on. */
+        fun <T> runLast(block: () -> T): T {
+            val result = run(block)
+            executor.allowCoreThreadTimeOut(true)
+            return result
+        }
     }
 
     companion object {

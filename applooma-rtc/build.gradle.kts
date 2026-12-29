@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "com.applooma"
-version = "1.0.2"
+version = "1.0.3"
 
 android {
     namespace = "com.applooma.rtc"
@@ -14,6 +14,7 @@ android {
 
     defaultConfig {
         minSdk = 24
+        testInstrumentationRunner = "com.applooma.rtc.EncoderPauseCheck"
         consumerProguardFiles("consumer-rules.pro")
         buildConfigField("String", "SDK_VERSION", "\"${project.version}\"")
     }

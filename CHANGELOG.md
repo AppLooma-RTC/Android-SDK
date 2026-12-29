@@ -1,5 +1,9 @@
 # Changelog
 
+## rtc-android 1.0.3 — 2026-12-29
+
+- Fixed: the app could be closed by a native crash (SIGABRT on the `EncoderQueue` thread, `IllegalStateException: Wrong thread`) on phones that encode video in hardware. When the camera had been off for more than 30 s with `enableCamera(false)`, leaving the channel or turning the camera on again reached the encoder on a different thread, which the encoder does not allow. The encoder now keeps its thread until it is released. No change is needed in the app.
+
 ## rtc-android 1.0.2 — 2026-12-08
 
 - Fixed: a user could be taken out of the room in the middle of a session when the network changed or was weak. If the upload connection failed at that moment, the SDK took it for a network that blocks our media ports, left the room and joined again through the cloud proxy (TLS 443); the others saw the user leave, and on a weak link the proxy join could fail several times. That check now runs only right after a join (45 s, with a network, not while reconnecting). Later in the session the normal reconnect handles it and the session is kept.
